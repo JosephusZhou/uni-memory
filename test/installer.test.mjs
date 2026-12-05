@@ -12,6 +12,7 @@ import {
   resolveAgentSelection,
 } from "../src/agents.mjs"
 import {
+  createDirLink,
   doctorGlobal,
   doctorProject,
   inspectGlobalState,
@@ -23,7 +24,7 @@ import {
 } from "../src/installer.mjs"
 import { initProject, runInitCommand } from "../src/init.mjs"
 import { supportsSqlite } from "../src/storage-sqlite.mjs"
-import { resolveEnv } from "../src/paths.mjs"
+import { commandExistsInPath, resolveEnv } from "../src/paths.mjs"
 import {
   getManagedBlockVersion,
   hasManagedBlock,
@@ -82,6 +83,24 @@ describe("Group 3: agents 注册表与 prompt-block 标记块", () => {
     fs.mkdirSync(path.join(proj, ".cursor"), { recursive: true })
     fs.writeFileSync(path.join(proj, "CLAUDE.md"), "# claude\n", "utf8")
     assert.deepEqual(new Set(detectProjectAgents(proj)), new Set(["claude-code", "cursor"]))
+  })
+
+  it("commandExistsInPath 在 win32 下按 PATHEXT 探测可执行文件，resolveEnv 暴露多 shim 路径", () => {
+    const dir = makeTempDir("um-pathext-")
+    fs.writeFileSync(path.join(dir, "claude.cmd"), "@echo off\r\n", "utf8")
+    fs.mkdirSync(path.join(dir, "codex.exe"), { recursive: true })
+
+    assert.equal(commandExistsInPath("claude", { platform: "win32", pathEnv: dir }), true)
+    assert.equal(commandExistsInPath("claude", { platform: "win32", pathEnv: `;"${dir}";` }), true)
+    assert.equal(commandExistsInPath("claude.cmd", { platform: "win32", pathEnv: dir }), true)
+    assert.equal(commandExistsInPath("codex", { platform: "win32", pathEnv: dir }), false)
+    assert.equal(commandExistsInPath("claude", { platform: "darwin", pathEnv: dir }), false)
+
+    const env = resolveEnv({ homeDir: dir })
+    assert.deepEqual(env.cliBinPaths, [
+      path.join(env.binDir, "uni-memory"),
+      path.join(env.binDir, "uni-memory.cmd"),
+    ])
   })
 
   it("upsertManagedBlock / removeManagedBlock 幂等、兼容 v1 升级到 v2、保留块外用户内容", () => {
@@ -260,11 +279,13 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     const home = makeTempDir("um-g-uninst-")
     const env = resolveEnv({ homeDir: home })
 
-    // 模拟已安装的 CLI 本体
+    // 模拟已安装的 CLI 本体与双 shim（uni-memory + uni-memory.cmd）
     fs.mkdirSync(env.cliHome, { recursive: true })
     fs.writeFileSync(path.join(env.cliHome, "marker.txt"), "cli", "utf8")
     fs.mkdirSync(env.binDir, { recursive: true })
     fs.symlinkSync(path.join(env.cliHome, "marker.txt"), env.cliBinPath)
+    const cmdShimPath = path.join(env.binDir, "uni-memory.cmd")
+    fs.writeFileSync(cmdShimPath, "@echo off\r\n", "utf8")
 
     installGlobal({ env, agentIds: ["claude-code", "codex"] })
 
@@ -289,15 +310,67 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     assert.equal(fs.existsSync(env.canonicalGlobalSkillDir), false)
     assert.equal(fs.existsSync(path.join(home, ".claude", "skills", "uni-memory")), false)
     assert.equal(fs.readFileSync(path.join(home, ".codex", "AGENTS.md"), "utf8"), "# Keep\n")
-    // CLI 完好保留
+    // CLI 完好保留（含 uni-memory.cmd）
     assert.equal(fs.lstatSync(env.cliBinPath).isSymbolicLink(), true)
+    assert.equal(fs.existsSync(cmdShimPath), true)
     assert.equal(fs.existsSync(env.cliHome), true)
 
-    // 显式 --purge-cli 连 CLI 一起删
+    // 显式 --purge-cli 连同全部受管 shim 一起删
     const purged = uninstallGlobal({ env, purgeCli: true })
     assert.ok(purged.applied > 0)
     assert.equal(fs.existsSync(env.cliBinPath), false)
+    assert.equal(fs.existsSync(cmdShimPath), false)
     assert.equal(fs.existsSync(env.cliHome), false)
+  })
+
+  it("createDirLink 在 win32 EPERM 时回退为绝对路径 junction，且绝对目标链接在刷新时保持幂等", () => {
+    const home = makeTempDir("um-junction-")
+    const targetDir = path.join(home, ".agents", "skills", "uni-memory")
+    const linkPath = path.join(home, ".claude", "skills", "uni-memory")
+    fs.mkdirSync(targetDir, { recursive: true })
+
+    // 1. win32 下 symlink("dir") 报 EPERM 时回退到绝对路径 junction
+    const calls = []
+    createDirLink(linkPath, targetDir, {
+      platform: "win32",
+      symlinkFn: (target, dest, type) => {
+        calls.push({ target, dest, type })
+        if (type === "dir") {
+          const err = new Error("operation not permitted")
+          err.code = "EPERM"
+          throw err
+        }
+      },
+    })
+    assert.deepEqual(calls, [
+      { target: path.relative(path.dirname(linkPath), targetDir), dest: linkPath, type: "dir" },
+      { target: path.resolve(targetDir), dest: linkPath, type: "junction" },
+    ])
+
+    // 非 win32 下 EPERM 不应静默吞掉
+    assert.throws(
+      () =>
+        createDirLink(linkPath, targetDir, {
+          platform: "darwin",
+          symlinkFn: () => {
+            const err = new Error("operation not permitted")
+            err.code = "EPERM"
+            throw err
+          },
+        }),
+      /operation not permitted/,
+    )
+
+    // 2. 用绝对路径软链模拟 NTFS junction，installGlobal 二次刷新与 doctorGlobal 必须保持幂等
+    const env = resolveEnv({ homeDir: home })
+    installGlobal({ env, agentIds: ["claude-code"] })
+    fs.rmSync(linkPath, { recursive: true, force: true })
+    fs.symlinkSync(path.resolve(env.canonicalGlobalSkillDir), linkPath, "dir")
+
+    const refresh = installGlobal({ env, agentIds: ["claude-code"] })
+    assert.equal(refresh.changedCount, 0)
+    assert.equal(fs.readlinkSync(linkPath), path.resolve(env.canonicalGlobalSkillDir))
+    assert.equal(doctorGlobal(env).ok, true)
   })
 
   it("inspectGlobalState 正确识别已接入、新检测与真源同步状态", () => {

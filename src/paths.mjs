@@ -10,18 +10,44 @@ export const SKILL_SRC_DIR = path.join(PACKAGE_ROOT, "skill")
 export const ASSETS_DIR = path.join(PACKAGE_ROOT, "assets")
 export const SKILL_NAME = "uni-memory"
 
-function defaultCommandExists(cmd) {
-  const pathEnv = process.env.PATH || ""
-  if (!pathEnv) return false
-  for (const dir of pathEnv.split(path.delimiter)) {
+export function commandExistsInPath(
+  cmd,
+  {
+    platform = process.platform,
+    pathEnv = process.env.PATH || "",
+    pathExt = process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD",
+  } = {},
+) {
+  if (!pathEnv || !cmd) return false
+  const isWin = platform === "win32"
+  const delimiter = isWin ? ";" : path.delimiter
+  const names = [cmd]
+  if (isWin && !path.extname(cmd)) {
+    const seen = new Set(names)
+    for (const rawExt of pathExt.split(";")) {
+      const ext = rawExt.trim()
+      if (!ext) continue
+      for (const variant of [ext, ext.toLowerCase()]) {
+        const name = `${cmd}${variant}`
+        if (!seen.has(name)) {
+          seen.add(name)
+          names.push(name)
+        }
+      }
+    }
+  }
+  const accessMode = isWin ? fs.constants.F_OK : fs.constants.X_OK
+  for (const rawDir of pathEnv.split(delimiter)) {
+    const dir = isWin ? rawDir.trim().replace(/^"(.*)"$/, "$1") : rawDir
     if (!dir) continue
-    const candidate = path.join(dir, cmd)
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK)
-      const stat = fs.statSync(candidate)
-      if (stat.isFile()) return true
-    } catch {
-      // ignore
+    for (const name of names) {
+      const candidate = path.join(dir, name)
+      try {
+        fs.accessSync(candidate, accessMode)
+        if (fs.statSync(candidate).isFile()) return true
+      } catch {
+        // ignore
+      }
     }
   }
   return false
@@ -54,13 +80,16 @@ export function resolveEnv(options = {}) {
       ? options.commandExists
       : isolated
         ? () => false
-        : defaultCommandExists
+        : commandExistsInPath
+
+  const cliBinPath = path.join(binDir, "uni-memory")
 
   return {
     homeDir,
     cliHome,
     binDir,
-    cliBinPath: path.join(binDir, "uni-memory"),
+    cliBinPath,
+    cliBinPaths: [cliBinPath, path.join(binDir, "uni-memory.cmd")],
     canonicalGlobalSkillsDir,
     canonicalGlobalSkillDir,
     applicationsDirs,

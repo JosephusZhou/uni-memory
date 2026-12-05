@@ -63,7 +63,7 @@ if [ -n "$LOCAL_SRC" ]; then
       _tmp="${INSTALL_HOME}.tmp.$$"
       rm -rf "$_tmp"
       mkdir -p "$_tmp"
-      for _item in package.json bin src skill assets install.sh README.md; do
+      for _item in package.json bin src skill assets install.sh install.ps1 README.md; do
         [ -e "$LOCAL_SRC/$_item" ] && cp -R "$LOCAL_SRC/$_item" "$_tmp/$_item"
       done
       rm -rf "$INSTALL_HOME"

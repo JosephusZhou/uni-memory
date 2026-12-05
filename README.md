@@ -18,7 +18,7 @@
 ## 核心设计（三层职责分离）
 
 1. **CLI 本体层（本机装一次）**
-   - 纯 Node.js（零第三方 npm 依赖），通过 `install.sh` 或 `npm` 安装一次即可；支持 `uni-memory upgrade` 一键拉新并刷新全局技能与提示词。
+   - 纯 Node.js（零第三方 npm 依赖），通过 `install.sh` / `install.ps1` 或 `npm` 安装一次即可；支持 `uni-memory upgrade` 一键拉新并刷新全局技能与提示词。
 2. **Agent 接入层（`install` / `uninstall`）**
    - **`uni-memory install -g`（推荐）**：把 Skill 真源写入 `~/.agents/skills/uni-memory/`，仅为需要独立目录的 Agent 建立**单技能软链**（原生扫描 `~/.agents/skills` 的工具不重复建链），绝不覆盖你原有的其他技能；同时向支持的 Agent 全局提示词文件幂等注入带 `docs/memory/` 门控的标记块。
    - **`uni-memory install`（项目级，可选）**：面向团队协作（共享 `AGENTS.md` / `CLAUDE.md`）或 Cursor、TRAE 等没有纯文本全局规则文件的 IDE；检测到全局已有 Skill 时自动跳过项目级技能复制。
@@ -32,7 +32,7 @@
 
 | 项目 | 要求 |
 | --- | --- |
-| **操作系统** | macOS / Linux（Windows 用户建议在 WSL 中使用） |
+| **操作系统** | macOS / Linux / Windows（Windows PowerShell 5.1+、PowerShell 7+ 或 WSL） |
 | **Node.js（Markdown 模式）** | **Node.js ≥ 18**（仅使用标准库，零外部依赖） |
 | **Node.js（SQLite 模式）** | **Node.js ≥ 22.5**（使用原生 `node:sqlite`，同样零外部依赖；低于 22.5 时 `init` 自动隐藏 SQLite 选项） |
 | **Git** | 远程一键安装、`uni-memory upgrade`、源码漂移检测与 `pre-commit` hook 需要 `git` |
@@ -42,6 +42,8 @@
 ## 快速开始
 
 ### 第 1 步：安装 `uni-memory` CLI 到本机
+
+#### macOS / Linux（`install.sh`）
 
 ```bash
 # 方式 A：远程一键安装（克隆到 ~/.local/share/uni-memory 并软链到 ~/.local/bin/uni-memory）
@@ -57,7 +59,21 @@ bash install.sh --link
 npm link
 ```
 
-> 支持环境变量自定义安装源与路径：`UNI_MEMORY_REPO`、`UNI_MEMORY_REF`、`UNI_MEMORY_HOME`、`UNI_MEMORY_BIN_DIR`。
+#### Windows PowerShell 5.1+ / 7+（`install.ps1`）
+
+```powershell
+# 方式 A：远程一键安装（克隆到 %USERPROFILE%\.local\share\uni-memory，并在 %USERPROFILE%\.local\bin 生成 uni-memory.cmd 与 uni-memory）
+irm https://raw.githubusercontent.com/JosephusZhou/uni-memory/main/install.ps1 | iex
+
+# 方式 B：本地克隆仓库后安装（加 --add-to-path 可自动写入当前用户 PATH）
+git clone https://github.com/JosephusZhou/uni-memory.git
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uni-memory\install.ps1 --add-to-path
+
+# 方式 C：本地开发模式（直接指向当前源码目录，修改代码实时生效）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --link
+```
+
+> 支持环境变量自定义安装源与路径：`UNI_MEMORY_REPO`、`UNI_MEMORY_REF`、`UNI_MEMORY_HOME`、`UNI_MEMORY_BIN_DIR`（Windows 额外支持 `UNI_MEMORY_REMOTE=1` 强制走远程模式）。Windows 安装脚本会在目标 bin 目录生成 `uni-memory.cmd`（PowerShell / cmd.exe）和 `uni-memory`（Git Bash / MSYS2）包装脚本，无需管理员权限或开发者模式。
 
 ### 第 2 步：全局接入本机已装 Agent
 
@@ -301,8 +317,9 @@ uni-memory clean
 如果老项目曾用旧版安装过项目级技能或插件（如 `.opencode/plugins/uni-memory.js`、`.claude/hooks/uni-memory.mjs`、`.pi/extensions/uni-memory.ts`），只需三步迁出：
 
 ```bash
-# 1. 本机装新版 CLI 并全局接入
+# 1. 本机装新版 CLI 并全局接入（Windows 请改用 install.ps1）
 bash /path/to/uni-memory/install.sh
+# Windows PowerShell: powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --add-to-path
 uni-memory install -g
 
 # 2. 进入老项目清理旧版 v1 插件、Hook、项目级旧技能和旧规则（docs/memory/ 完好保留）

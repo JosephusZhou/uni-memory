@@ -13,6 +13,7 @@ import { upgradeCli } from "../src/upgrade.mjs"
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const CLI_BIN = path.join(REPO_ROOT, "bin", "uni-memory.mjs")
 const INSTALL_SH = path.join(REPO_ROOT, "install.sh")
+const INSTALL_PS1 = path.join(REPO_ROOT, "install.ps1")
 const temps = []
 
 function makeTempDir(prefix = "um-cli-") {
@@ -327,6 +328,34 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
     })
     assert.match(sameDirCopy, /跳过复制/)
     assert.equal(fs.existsSync(path.join(installHome, "bin", "uni-memory.mjs")), true)
+  })
+
+  it("install.ps1 满足 PS 5.1/7+ 静态约束：纯 ASCII 无 BOM、默认仓库与必需参数齐全", () => {
+    const raw = fs.readFileSync(INSTALL_PS1)
+    assert.equal(raw.length > 0, true)
+    // 无 UTF-8 BOM (EF BB BF)，避免 irm ... | iex 管道执行失败
+    assert.equal(raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf, false)
+    // 纯 ASCII，避免 Windows PowerShell 5.1 按系统 ANSI 代码页解析乱码
+    for (let i = 0; i < raw.length; i += 1) {
+      assert.ok(raw[i] <= 0x7f, `install.ps1 第 ${i} 字节包含非 ASCII 字符: 0x${raw[i].toString(16)}`)
+    }
+
+    const text = raw.toString("utf8")
+    assert.match(text, /https:\/\/github\.com\/JosephusZhou\/uni-memory\.git/)
+    assert.doesNotMatch(text, /zhousenfeng\/uni-memory/)
+    for (const token of [
+      "--link",
+      "--add-to-path",
+      "--help",
+      "UNI_MEMORY_REPO",
+      "UNI_MEMORY_REF",
+      "UNI_MEMORY_HOME",
+      "UNI_MEMORY_BIN_DIR",
+      "UNI_MEMORY_REMOTE",
+      "uni-memory.cmd",
+    ]) {
+      assert.ok(text.includes(token), `install.ps1 缺少关键声明或参数: ${token}`)
+    }
   })
 
   it("未知选项与缺值选项立即报错拦截，避免静默误执行", () => {

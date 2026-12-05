@@ -51,7 +51,7 @@ function lstatSafe(target) {
 }
 
 function resolveSymlinkTarget(linkPath) {
-  const raw = fs.readlinkSync(linkPath)
+  const raw = fs.readlinkSync(linkPath).replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "")
   return path.resolve(path.dirname(linkPath), raw)
 }
 
@@ -61,6 +61,9 @@ function isManagedSymlinkTo(linkPath, expectedTarget) {
   const resolved = resolveSymlinkTarget(linkPath)
   const normExpected = path.resolve(expectedTarget)
   if (resolved === normExpected) return true
+  if (process.platform === "win32" && resolved.toLowerCase() === normExpected.toLowerCase()) {
+    return true
+  }
   try {
     if (fs.existsSync(resolved) && fs.existsSync(normExpected)) {
       return fs.realpathSync(resolved) === fs.realpathSync(normExpected)
@@ -134,12 +137,34 @@ function writeFileEnsureDir(file, content) {
   fs.writeFileSync(file, content, "utf8")
 }
 
-function createRelativeSymlink(linkPath, targetDir) {
+function removeLinkSafe(linkPath) {
+  // Windows 的目录软链与 NTFS junction 不能用 fs.unlinkSync 删除（会报 EPERM），需使用 rmSync
+  fs.rmSync(linkPath, { recursive: true, force: true })
+}
+
+export function createDirLink(
+  linkPath,
+  targetDir,
+  { platform = process.platform, symlinkFn = fs.symlinkSync } = {},
+) {
   fs.mkdirSync(path.dirname(linkPath), { recursive: true })
   const relTarget = path.relative(path.dirname(linkPath), targetDir)
-  const st = lstatSafe(linkPath)
-  if (st) fs.rmSync(linkPath, { recursive: true, force: true })
-  fs.symlinkSync(relTarget, linkPath, "dir")
+  if (lstatSafe(linkPath)) removeLinkSafe(linkPath)
+  try {
+    symlinkFn(relTarget, linkPath, "dir")
+  } catch (err) {
+    // Windows 未开开发者模式且非管理员时 dir 软链会报 EPERM，回退为免提权的绝对路径 NTFS junction
+    if (platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES")) {
+      symlinkFn(path.resolve(targetDir), linkPath, "junction")
+      return
+    }
+    throw err
+  }
+}
+
+function getManagedCliBinPaths(env) {
+  const list = Array.isArray(env.cliBinPaths) && env.cliBinPaths.length ? env.cliBinPaths : [env.cliBinPath]
+  return [...new Set(list.filter(Boolean))]
 }
 
 function removeEmptyParentIfSafe(dir, stopAt) {
@@ -230,7 +255,7 @@ export function inspectGlobalState(env) {
     canonicalSkillDir: env.canonicalGlobalSkillDir,
     canonicalExists,
     canonicalInSync,
-    cliBinExists: Boolean(lstatSafe(env.cliBinPath)),
+    cliBinExists: getManagedCliBinPaths(env).some((p) => Boolean(lstatSafe(p))),
     cliHomeExists: fs.existsSync(env.cliHome),
     agents,
     installedAgentIds: agents.filter((a) => a.installed).map((a) => a.id),
@@ -281,20 +306,18 @@ export function installGlobal({
           op: "+",
           target: linkPath,
           label: `${agent.name} 单技能软链`,
-          apply: () => createRelativeSymlink(linkPath, env.canonicalGlobalSkillDir),
+          apply: () => createDirLink(linkPath, env.canonicalGlobalSkillDir),
         })
       } else if (st.isSymbolicLink() && isManagedSymlinkTo(linkPath, env.canonicalGlobalSkillDir)) {
-        const expectedRel = path.relative(path.dirname(linkPath), env.canonicalGlobalSkillDir)
-        const currentRaw = fs.readlinkSync(linkPath)
         const broken = !fs.existsSync(path.join(linkPath, "SKILL.md")) && !needSkillSync
-        if (currentRaw === expectedRel && !broken) {
+        if (!broken) {
           ops.push({ op: "=", target: linkPath, label: `${agent.name} 单技能软链已就绪`, apply: () => {} })
         } else {
           ops.push({
             op: "~",
             target: linkPath,
             label: `${agent.name} 修复/规范化单技能软链`,
-            apply: () => createRelativeSymlink(linkPath, env.canonicalGlobalSkillDir),
+            apply: () => createDirLink(linkPath, env.canonicalGlobalSkillDir),
           })
         }
       } else if (force) {
@@ -302,7 +325,7 @@ export function installGlobal({
           op: "~",
           target: linkPath,
           label: `${agent.name} 强制替换为单技能软链`,
-          apply: () => createRelativeSymlink(linkPath, env.canonicalGlobalSkillDir),
+          apply: () => createDirLink(linkPath, env.canonicalGlobalSkillDir),
         })
       } else {
         warnings.push(`跳过 ${linkPath}：已存在非 uni-memory 托管的同名文件或目录（加 --force 可强制替换）`)
@@ -348,7 +371,7 @@ export function installGlobal({
         op: "-",
         target: linkPath,
         label: `移除 ${agent.name} 单技能软链`,
-        apply: () => fs.unlinkSync(linkPath),
+        apply: () => removeLinkSafe(linkPath),
       })
     }
     const promptPath = globalPromptFilePath(agent, env)
@@ -418,7 +441,7 @@ export function uninstallGlobal({
         op: "-",
         target: linkPath,
         label: `移除 ${agent.name} 单技能软链`,
-        apply: () => fs.unlinkSync(linkPath),
+        apply: () => removeLinkSafe(linkPath),
       })
     } else {
       warnings.push(`保留 ${linkPath}：不是指向 ~/.agents/skills/uni-memory 的托管软链`)
@@ -456,13 +479,15 @@ export function uninstallGlobal({
 
   // 4. 默认保留 CLI 本体，仅显式 --purge-cli 才删
   if (purgeCli) {
-    if (lstatSafe(env.cliBinPath)) {
-      ops.push({
-        op: "-",
-        target: env.cliBinPath,
-        label: "删除本机 CLI 入口软链",
-        apply: () => fs.unlinkSync(env.cliBinPath),
-      })
+    for (const binPath of getManagedCliBinPaths(env)) {
+      if (lstatSafe(binPath)) {
+        ops.push({
+          op: "-",
+          target: binPath,
+          label: "删除本机 CLI 入口",
+          apply: () => fs.unlinkSync(binPath),
+        })
+      }
     }
     if (fs.existsSync(env.cliHome)) {
       ops.push({
@@ -723,7 +748,7 @@ export function installProject({
           op: "+",
           target: linkPath,
           label: `${agent.name} 项目单技能软链`,
-          apply: () => createRelativeSymlink(linkPath, localCanonical),
+          apply: () => createDirLink(linkPath, localCanonical),
         })
       } else if (st.isSymbolicLink() && isManagedSymlinkTo(linkPath, localCanonical)) {
         ops.push({ op: "=", target: linkPath, label: `${agent.name} 项目单技能软链已就绪`, apply: () => {} })
@@ -732,7 +757,7 @@ export function installProject({
           op: "~",
           target: linkPath,
           label: `${agent.name} 强制替换项目单技能软链`,
-          apply: () => createRelativeSymlink(linkPath, localCanonical),
+          apply: () => createDirLink(linkPath, localCanonical),
         })
       } else {
         warnings.push(`跳过 ${linkPath}：已存在非托管文件或目录（加 --force 可覆盖）`)
@@ -1046,7 +1071,7 @@ export function uninstallProject({
             target: item.path,
             label: `删除项目级技能软链（${path.relative(root, item.path)}）`,
             apply: () => {
-              fs.unlinkSync(item.path)
+              removeLinkSafe(item.path)
               removeEmptyParentIfSafe(path.dirname(item.path), root)
             },
           })
@@ -1078,7 +1103,7 @@ export function uninstallProject({
           target: item.path,
           label: `移除空旧版目录软链（${path.relative(root, item.path)}）`,
           apply: () => {
-            fs.unlinkSync(item.path)
+            removeLinkSafe(item.path)
             removeEmptyParentIfSafe(path.dirname(item.path), root)
           },
         })
