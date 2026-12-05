@@ -55,8 +55,10 @@ bash uni-memory/install.sh
 
 # 方式 C：本地开发模式（直接软链当前源码目录，修改代码实时生效）
 bash install.sh --link
-# 或通过 npm
+# 或通过 npm（无需发布 npm 包也可直接从 GitHub 或本地目录安装）
 npm link
+# npm install -g .
+# npm install -g git+https://github.com/JosephusZhou/uni-memory.git
 ```
 
 #### Windows PowerShell 5.1+ / 7+（`install.ps1`）
@@ -246,14 +248,14 @@ uni-memory clean
 | 命令 | 说明 |
 | --- | --- |
 | `uni-memory install -g` | 全局接入 Agent（交互总览支持全新安装 / 增删 Agent / 刷新；`--agents auto\|all\|a,b`、`--refresh`、`--dry-run`、`--yes`） |
-| `uni-memory uninstall -g` | 全局卸载提示词块、单技能软链与全局 Skill（**默认保留 CLI**；加 `--purge-cli` 连 CLI 一并删除） |
+| `uni-memory uninstall -g` | 全局卸载提示词块、单技能软链与全局 Skill（**默认保留 CLI**；加 `--purge-cli` 清理受管 CLI，npm 安装则打印 `npm uninstall -g` 指引） |
 | `uni-memory init [--storage markdown\|sqlite] [--track-db] [--install-git-hook]` | 在当前项目创建并启用 `docs/memory/`（Node ≥ 22.5 首次交互可选 Markdown / SQLite） |
 | `uni-memory install` | 项目级规则接入（检测到全局 Skill 时跳过本地技能；`--with-skill` 强制安装本地技能） |
 | `uni-memory uninstall` | 项目级卸载规则块、Git hook 与旧版 v1 插件/技能（**默认保留 `docs/memory/` 数据**；`--purge-data` 才删数据） |
-| `uni-memory upgrade [--ref <ref>]` | 拉取 GitHub 最新版 CLI 并自动刷新全局 Skill 与已接入提示词块 |
+| `uni-memory upgrade [--ref <ref>]` | 按安装方式自动分流：Git 克隆自动拉取并刷新全局资产；`--link` / `npm link` 跳过 `git pull` 仅刷新资产；`npm` 全局或本地拷贝打印对应手动命令 |
 | `uni-memory update [-g]` | 不联网升级，将当前 CLI 内置模板同步刷新到全局（`-g`）或当前项目 |
 | `uni-memory agents [--json]` | 列出所有支持的 Agent、本机检测结果与全局接入状态 |
-| `uni-memory doctor [-g]` | 体检全局软链与提示词健康度（`-g`）或当前项目记忆、旧版冲突与格式校验 |
+| `uni-memory doctor [-g]` | 体检全局 CLI 安装方式、PATH 重复入口、软链与提示词健康度（`-g`）或当前项目记忆、旧版冲突与格式校验 |
 
 ### 日常记忆读写与维护
 
@@ -343,7 +345,7 @@ uni-memory uninstall --purge-data
 # 移除本机全局 Skill 与全局提示词块（保留 CLI 命令本身）
 uni-memory uninstall -g
 
-# 连同本机安装的 CLI 本体与软链一并彻底删除
+# 连同本机受管的 CLI 本体与软链一并删除（npm 安装方式会输出手动卸载命令）
 uni-memory uninstall -g --purge-cli
 ```
 

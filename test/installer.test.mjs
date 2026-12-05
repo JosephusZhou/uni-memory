@@ -695,4 +695,59 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     assert.equal(badNodeReport.storage, "sqlite")
     assert.ok(badNodeReport.problems.some((p) => p.includes("22.5")))
   })
+
+  it("uninstallGlobal --purge-cli 与 doctorGlobal 按安装形式输出对应提示并检测 PATH 重复入口", () => {
+    const tmp = makeTempDir("um-install-mode-")
+    const home = path.join(tmp, "home")
+    const npmPkgDir = path.join(tmp, "npm", "lib", "node_modules", "uni-memory")
+    fs.mkdirSync(path.join(npmPkgDir, "bin"), { recursive: true })
+    const npmEntry = path.join(npmPkgDir, "bin", "uni-memory.mjs")
+    fs.writeFileSync(npmEntry, "#!/usr/bin/env node\n", "utf8")
+
+    const binA = path.join(tmp, "binA", "uni-memory")
+    const binB = path.join(tmp, "binB", "uni-memory")
+    fs.mkdirSync(path.dirname(binA), { recursive: true })
+    fs.mkdirSync(path.dirname(binB), { recursive: true })
+    fs.writeFileSync(binA, "#!/usr/bin/env node\n", "utf8")
+    fs.writeFileSync(binB, "#!/usr/bin/env node\n", "utf8")
+
+    const env = resolveEnv({
+      homeDir: home,
+      findCommands: () => [binA, binB],
+    })
+    installGlobal({ env, agentIds: ["claude-code"] })
+
+    const doc = doctorGlobal(env, { repoDir: npmPkgDir, entryScript: npmEntry })
+    assert.equal(doc.installMode.mode, "npm-global")
+    assert.ok(doc.notes.some((n) => n.includes("npm 全局包安装")))
+    assert.ok(doc.warnings.some((w) => w.includes("多个不同的 uni-memory 入口")))
+
+    const uninst = uninstallGlobal({ env, purgeCli: true, repoDir: npmPkgDir, entryScript: npmEntry })
+    assert.equal(uninst.installMode.mode, "npm-global")
+    assert.ok(uninst.notes.some((n) => n.includes("npm uninstall -g uni-memory")))
+    assert.equal(fs.existsSync(npmPkgDir), true, "npm 包目录不应被擅自删除")
+
+    // Windows 同目录下 uni-memory + uni-memory.cmd 双 shim 不得误报重复入口
+    const winBinDir = path.join(tmp, "win-bin")
+    fs.mkdirSync(winBinDir, { recursive: true })
+    const winSh = path.join(winBinDir, "uni-memory")
+    const winCmd = path.join(winBinDir, "uni-memory.cmd")
+    fs.writeFileSync(winSh, "#!/bin/sh\n", "utf8")
+    fs.writeFileSync(winCmd, "@echo off\r\n", "utf8")
+    const winEnv = resolveEnv({ homeDir: home, findCommands: () => [winSh, winCmd] })
+    const winDoc = doctorGlobal(winEnv, { repoDir: npmPkgDir, entryScript: npmEntry, platform: "win32" })
+    assert.equal(winDoc.warnings.length, 0)
+
+    // local-link dry-run 时不输出完成时态文案
+    const devRepo = path.join(tmp, "dev-repo")
+    fs.mkdirSync(path.join(devRepo, "bin"), { recursive: true })
+    fs.mkdirSync(path.join(devRepo, ".git"), { recursive: true })
+    const devEntry = path.join(devRepo, "bin", "uni-memory.mjs")
+    fs.writeFileSync(devEntry, "#!/usr/bin/env node\n", "utf8")
+    fs.mkdirSync(winEnv.binDir, { recursive: true })
+    fs.symlinkSync(devEntry, winEnv.cliBinPath)
+    const dryUninst = uninstallGlobal({ env: winEnv, purgeCli: true, dryRun: true, repoDir: devRepo })
+    assert.equal(dryUninst.installMode.mode, "local-link")
+    assert.ok(dryUninst.notes.some((n) => n.includes("将清理受管 CLI 入口")))
+  })
 })

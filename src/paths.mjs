@@ -10,15 +10,42 @@ export const SKILL_SRC_DIR = path.join(PACKAGE_ROOT, "skill")
 export const ASSETS_DIR = path.join(PACKAGE_ROOT, "assets")
 export const SKILL_NAME = "uni-memory"
 
-export function commandExistsInPath(
+function realpathSafe(p) {
+  const resolved = path.resolve(p)
+  try {
+    return fs.realpathSync(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+function lstatSafe(p) {
+  try {
+    return fs.lstatSync(p)
+  } catch {
+    return null
+  }
+}
+
+function isWithinDir(targetPath, parentDir) {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath))
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))
+}
+
+function isInsideNodeModules(p) {
+  return path.resolve(p).split(path.sep).includes("node_modules")
+}
+
+export function findCommandsInPath(
   cmd,
   {
     platform = process.platform,
     pathEnv = process.env.PATH || "",
     pathExt = process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD",
+    firstOnly = false,
   } = {},
 ) {
-  if (!pathEnv || !cmd) return false
+  if (!pathEnv || !cmd) return []
   const isWin = platform === "win32"
   const delimiter = isWin ? ";" : path.delimiter
   const names = [cmd]
@@ -37,20 +64,31 @@ export function commandExistsInPath(
     }
   }
   const accessMode = isWin ? fs.constants.F_OK : fs.constants.X_OK
+  const found = []
+  const seenPaths = new Set()
   for (const rawDir of pathEnv.split(delimiter)) {
     const dir = isWin ? rawDir.trim().replace(/^"(.*)"$/, "$1") : rawDir
     if (!dir) continue
     for (const name of names) {
       const candidate = path.join(dir, name)
+      if (seenPaths.has(candidate)) continue
       try {
         fs.accessSync(candidate, accessMode)
-        if (fs.statSync(candidate).isFile()) return true
+        if (fs.statSync(candidate).isFile()) {
+          seenPaths.add(candidate)
+          found.push(candidate)
+          if (firstOnly) return found
+        }
       } catch {
         // ignore
       }
     }
   }
-  return false
+  return found
+}
+
+export function commandExistsInPath(cmd, options = {}) {
+  return findCommandsInPath(cmd, { ...options, firstOnly: true }).length > 0
 }
 
 export function resolveEnv(options = {}) {
@@ -82,6 +120,13 @@ export function resolveEnv(options = {}) {
         ? () => false
         : commandExistsInPath
 
+  const findCommands =
+    options.findCommands !== undefined
+      ? options.findCommands
+      : isolated
+        ? () => []
+        : findCommandsInPath
+
   const cliBinPath = path.join(binDir, "uni-memory")
 
   return {
@@ -94,6 +139,104 @@ export function resolveEnv(options = {}) {
     canonicalGlobalSkillDir,
     applicationsDirs,
     commandExists,
+    findCommands,
+  }
+}
+
+function isCliBinLinkedTo(env, targetRealDir) {
+  const expectedEntry = path.join(targetRealDir, "bin", "uni-memory.mjs")
+  const normalizedAbs = expectedEntry.replaceAll("\\", "/")
+  const caseInsensitive = process.platform === "win32" || /^[A-Za-z]:\//.test(normalizedAbs)
+  const expectedNorm = caseInsensitive ? normalizedAbs.toLowerCase() : normalizedAbs
+  const candidates = Array.isArray(env.cliBinPaths) && env.cliBinPaths.length ? env.cliBinPaths : [env.cliBinPath]
+  for (const binPath of candidates) {
+    if (!binPath) continue
+    const st = lstatSafe(binPath)
+    if (!st) continue
+    if (st.isSymbolicLink()) {
+      const target = realpathSafe(binPath)
+      if (caseInsensitive ? target.toLowerCase() === expectedEntry.toLowerCase() : target === expectedEntry) {
+        return true
+      }
+      continue
+    }
+    // Windows install.ps1 --link 会生成包含绝对或相对入口路径（%~dp0 / $(dirname "$0")）的文本 shim
+    if (st.isFile() && st.size <= 4096) {
+      try {
+        const raw = fs.readFileSync(binPath, "utf8")
+        const normalizedText = raw.replaceAll("%%", "%").replaceAll("'\\''", "'").replaceAll("\\", "/")
+        const hay = caseInsensitive ? normalizedText.toLowerCase() : normalizedText
+        if (hay.includes(expectedNorm)) return true
+        const rel = path.relative(realpathSafe(path.dirname(binPath)), expectedEntry).replaceAll("\\", "/")
+        if (rel) {
+          const relNorm = caseInsensitive ? rel.toLowerCase() : rel
+          if (hay.includes(`%~dp0${relNorm}`) || hay.includes(`/${relNorm}`)) return true
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return false
+}
+
+function isNpmLinkedEntry(entryScript, targetRealDir, env) {
+  if (!entryScript) return false
+  const entryAbs = path.resolve(entryScript)
+  const entryReal = realpathSafe(entryAbs)
+  const expectedEntry = path.join(targetRealDir, "bin", "uni-memory.mjs")
+  if (entryReal !== expectedEntry || entryAbs === expectedEntry) return false
+  if (isWithinDir(entryAbs, env.binDir) || isWithinDir(entryAbs, targetRealDir)) return false
+  if (isInsideNodeModules(entryAbs)) return true
+  return Boolean(lstatSafe(entryAbs)?.isSymbolicLink())
+}
+
+/**
+ * 识别当前 CLI 的安装方式，供 upgrade / uninstall / doctor 分流处理。
+ */
+export function detectInstallMode({
+  repoDir = PACKAGE_ROOT,
+  env,
+  entryScript = process.argv[1],
+} = {}) {
+  const resolvedEnv = env || resolveEnv()
+  const dir = path.resolve(repoDir)
+  const realDir = realpathSafe(dir)
+  const cliHomeReal = realpathSafe(resolvedEnv.cliHome)
+  const hasGit = fs.existsSync(path.join(realDir, ".git")) || fs.existsSync(path.join(dir, ".git"))
+  const normalizedEntry = entryScript ? path.resolve(entryScript) : null
+
+  let mode = "unknown"
+  let label = "非 Git 目录"
+
+  if (realDir === cliHomeReal) {
+    if (hasGit) {
+      mode = "git-clone"
+      label = "Git 克隆安装（install.sh / install.ps1）"
+    } else {
+      mode = "local-copy"
+      label = "本地源码拷贝安装（install.sh / install.ps1）"
+    }
+  } else if (isInsideNodeModules(realDir)) {
+    mode = "npm-global"
+    label = "npm 全局包安装"
+  } else if (isNpmLinkedEntry(normalizedEntry, realDir, resolvedEnv)) {
+    mode = "npm-link"
+    label = "npm 本地链接模式（npm link）"
+  } else if (isCliBinLinkedTo(resolvedEnv, realDir)) {
+    mode = "local-link"
+    label = "本地开发链接模式（install.sh --link / install.ps1 --link）"
+  } else if (hasGit) {
+    mode = "git-repo"
+    label = "独立 Git 源码目录"
+  }
+
+  return {
+    mode,
+    label,
+    packageRoot: realDir,
+    isGitRepo: hasGit,
+    entryScript: normalizedEntry,
   }
 }
 

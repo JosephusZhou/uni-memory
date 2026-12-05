@@ -12,7 +12,7 @@ import {
 } from "./agents.mjs"
 import { checkMemory, collectStats, findRoot, loadConfig, memoryDir } from "./memory.mjs"
 import { initProject, resolveGitPreCommitHookPath } from "./init.mjs"
-import { ASSETS_DIR, SKILL_NAME, SKILL_SRC_DIR, readPackageVersion, resolveEnv } from "./paths.mjs"
+import { ASSETS_DIR, SKILL_NAME, SKILL_SRC_DIR, detectInstallMode, readPackageVersion, resolveEnv } from "./paths.mjs"
 import { assertSqliteSupported, supportsSqlite } from "./storage-sqlite.mjs"
 import {
   BLOCK_VERSION,
@@ -413,14 +413,18 @@ export function uninstallGlobal({
   agentIds = null,
   purgeCli = false,
   dryRun = false,
+  repoDir,
+  entryScript,
 } = {}) {
   const state = inspectGlobalState(env)
+  const installInfo = detectInstallMode({ repoDir, env, entryScript })
   const fullUninstall = agentIds === null
   const targetIds = fullUninstall ? AGENTS.map((a) => a.id) : agentIds
   const targetSet = new Set(targetIds)
 
   const ops = []
   const warnings = []
+  const notes = []
 
   // 计算卸载后仍然保留接入的 Agent，确保共用提示词文件（如 ~/.gemini/GEMINI.md）不被误删
   const remainingIds = fullUninstall
@@ -479,8 +483,10 @@ export function uninstallGlobal({
 
   // 4. 默认保留 CLI 本体，仅显式 --purge-cli 才删
   if (purgeCli) {
+    let removedManaged = false
     for (const binPath of getManagedCliBinPaths(env)) {
       if (lstatSafe(binPath)) {
+        removedManaged = true
         ops.push({
           op: "-",
           target: binPath,
@@ -490,12 +496,29 @@ export function uninstallGlobal({
       }
     }
     if (fs.existsSync(env.cliHome)) {
+      removedManaged = true
       ops.push({
         op: "-",
         target: env.cliHome,
         label: "删除本机 CLI 安装目录",
         apply: () => fs.rmSync(env.cliHome, { recursive: true, force: true }),
       })
+    }
+
+    if (installInfo.mode === "npm-global") {
+      notes.push(
+        `当前 CLI 通过 npm 全局安装（${installInfo.packageRoot}），未自动删除 npm 包；请手动执行：npm uninstall -g uni-memory`,
+      )
+    } else if (installInfo.mode === "npm-link") {
+      notes.push(
+        `当前 CLI 通过 npm link 链接到本地源码（${installInfo.packageRoot}），未自动解除 npm 链接；请手动执行：npm uninstall -g uni-memory（本地源码目录会保留）`,
+      )
+    } else if (installInfo.mode === "local-link" && removedManaged) {
+      notes.push(
+        dryRun
+          ? `将清理受管 CLI 入口，本地源码目录会保留未动：${installInfo.packageRoot}`
+          : `已清理受管 CLI 入口，本地源码目录保留未动：${installInfo.packageRoot}`,
+      )
     }
   }
 
@@ -509,16 +532,48 @@ export function uninstallGlobal({
     }
   }
 
-  return { ops, warnings, changedCount: ops.length, applied, dryRun, purgeCli }
+  return { ops, warnings, notes, changedCount: ops.length, applied, dryRun, purgeCli, installMode: installInfo }
 }
 
-export function doctorGlobal(env) {
+export function doctorGlobal(env, { repoDir, entryScript, platform = process.platform } = {}) {
   const state = inspectGlobalState(env)
+  const installInfo = detectInstallMode({ repoDir, env, entryScript })
   const problems = []
+  const warnings = []
   const notes = []
 
   notes.push(`CLI 版本：v${readPackageVersion()}`)
+  notes.push(`CLI 安装方式：${installInfo.label}（${installInfo.packageRoot}）`)
   notes.push(`全局 Skill 真源：${env.canonicalGlobalSkillDir}`)
+
+  const pathCmds = typeof env.findCommands === "function" ? env.findCommands("uni-memory") : []
+  if (pathCmds.length > 1) {
+    const isWin = platform === "win32"
+    const distinctTargets = new Set(
+      pathCmds.map((p) => {
+        const resolved = path.resolve(p)
+        try {
+          const st = fs.lstatSync(resolved)
+          const real = fs.realpathSync(resolved)
+          if (isWin) {
+            // Windows 同目录下非软链的 uni-memory 与 uni-memory.cmd 属于同一套 shim，按无后缀基础路径归并
+            const base = !st.isSymbolicLink()
+              ? path.join(path.dirname(real), path.basename(real, path.extname(real)))
+              : real
+            return base.toLowerCase()
+          }
+          return real
+        } catch {
+          return isWin ? resolved.toLowerCase() : resolved
+        }
+      }),
+    )
+    if (distinctTargets.size > 1) {
+      warnings.push(
+        `检测到 PATH 中存在多个不同的 uni-memory 入口（当前优先：${pathCmds[0]}）：${pathCmds.join("、")}。建议清理多余安装避免版本混淆。`,
+      )
+    }
+  }
 
   if (!state.canonicalExists) {
     problems.push(`全局 Skill 真源缺失：${env.canonicalGlobalSkillDir}（运行 uni-memory install -g 安装）`)
@@ -547,7 +602,9 @@ export function doctorGlobal(env) {
   return {
     ok: problems.length === 0,
     problems,
+    warnings,
     notes,
+    installMode: installInfo,
     state,
   }
 }
@@ -1306,7 +1363,7 @@ function printInstallerHelp(command) {
   -y, --yes             非交互模式直接落盘
   --force               强制覆盖非托管同名技能目录
   --with-skill          项目级 install 时强制安装本地 Skill（即使全局已安装）
-  --purge-cli           仅 uninstall -g：连本机 CLI 本体一起卸载
+  --purge-cli           仅 uninstall -g：清理受管 CLI 本体（npm 安装输出手动命令）
   --purge-data          仅项目级 uninstall：连 docs/memory/ 记忆数据一起删除（危险）
   --target <dir>        项目根目录（默认自动向上查找）
   --json                以 JSON 输出（agents / doctor 支持）`
@@ -1355,6 +1412,7 @@ export async function runInstallerCommand(command, rawArgs = [], options = {}) {
         for (const n of report.notes) console.log(n)
         const installedNames = report.state.agents.filter((a) => a.installed).map((a) => a.name)
         console.log(`已接入 Agent：${installedNames.length ? installedNames.join("、") : "无"}`)
+        for (const w of report.warnings || []) console.warn(`⚠ ${w}`)
         for (const p of report.problems) console.error(`✖ ${p}`)
         if (report.ok) console.log("✔ 全局安装状态健康")
       }
@@ -1524,7 +1582,7 @@ export async function runInstallerCommand(command, rawArgs = [], options = {}) {
       if (!dryRun && !flags.yes) {
         const preview = uninstallGlobal({ env, agentIds: targetIds, purgeCli, dryRun: true })
         printOps(preview.ops)
-        printWarningsAndNotes(preview.warnings)
+        printWarningsAndNotes(preview.warnings, preview.notes)
         if (preview.changedCount === 0) {
           console.log("\n✔ 无需清理（未检测到全局安装项）")
           return
@@ -1534,8 +1592,12 @@ export async function runInstallerCommand(command, rawArgs = [], options = {}) {
           process.exitCode = 1
           return
         }
+        const isNpmManaged =
+          preview.installMode?.mode === "npm-global" || preview.installMode?.mode === "npm-link"
         const question = purgeCli
-          ? "确认执行全局卸载并删除本机 CLI 本体？"
+          ? isNpmManaged
+            ? "确认执行全局卸载？（CLI 需随后通过 npm 手动卸载）"
+            : "确认执行全局卸载并删除本机 CLI 本体？"
           : "确认执行全局卸载（保留 CLI 本体）？"
         if (!(await confirmAction(question))) {
           console.log("已取消卸载。")
@@ -1549,7 +1611,7 @@ export async function runInstallerCommand(command, rawArgs = [], options = {}) {
         dryRun,
       })
       printOps(res.ops)
-      printWarningsAndNotes(res.warnings)
+      printWarningsAndNotes(res.warnings, res.notes)
       if (dryRun) {
         console.log(`\n干跑：${res.changedCount} 处待清理`)
       } else {

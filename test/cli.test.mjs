@@ -6,7 +6,7 @@ import path from "node:path"
 import { afterEach, describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
 
-import { resolveEnv } from "../src/paths.mjs"
+import { detectInstallMode, resolveEnv } from "../src/paths.mjs"
 import { supportsSqlite } from "../src/storage-sqlite.mjs"
 import { upgradeCli } from "../src/upgrade.mjs"
 
@@ -416,5 +416,81 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
     runBin(["edit", "--root", proj, id, "--append-log", "端到端补充记录"], { cwd: proj, homeDir: home })
     runBin(["check", "--root", proj], { cwd: proj, homeDir: home })
     runBin(["doctor", "--target", proj], { cwd: proj, homeDir: home })
+  })
+
+  it("自动识别 5 种安装形式（git-clone / local-copy / local-link / npm-global / npm-link）并分流 upgrade 行为", () => {
+    const tmp = makeTempDir("um-modes-")
+    const home = path.join(tmp, "home")
+    const env = resolveEnv({ homeDir: home })
+    fs.mkdirSync(home, { recursive: true })
+    fs.mkdirSync(env.binDir, { recursive: true })
+
+    // 1. local-copy：cliHome 内无 .git
+    fs.mkdirSync(path.join(env.cliHome, "bin"), { recursive: true })
+    fs.writeFileSync(path.join(env.cliHome, "bin", "uni-memory.mjs"), "#!/usr/bin/env node\n", "utf8")
+    const copyMode = detectInstallMode({ repoDir: env.cliHome, env, entryScript: env.cliBinPath })
+    assert.equal(copyMode.mode, "local-copy")
+    const copyRes = upgradeCli({ repoDir: env.cliHome, env, entryScript: env.cliBinPath })
+    assert.equal(copyRes.mode, "local-copy")
+    assert.equal(copyRes.pulled, false)
+    assert.ok(copyRes.messages.some((m) => m.includes("install.sh")))
+
+    // 2. git-clone：cliHome 内有 .git
+    fs.mkdirSync(path.join(env.cliHome, ".git"), { recursive: true })
+    const gitCloneMode = detectInstallMode({ repoDir: env.cliHome, env, entryScript: env.cliBinPath })
+    assert.equal(gitCloneMode.mode, "git-clone")
+
+    // 3. npm-global：位于 node_modules/uni-memory 下
+    const npmGlobalDir = path.join(tmp, "npm-prefix", "lib", "node_modules", "uni-memory")
+    fs.mkdirSync(path.join(npmGlobalDir, "bin"), { recursive: true })
+    fs.writeFileSync(path.join(npmGlobalDir, "bin", "uni-memory.mjs"), "#!/usr/bin/env node\n", "utf8")
+    const npmGlobalMode = detectInstallMode({
+      repoDir: npmGlobalDir,
+      env,
+      entryScript: path.join(npmGlobalDir, "bin", "uni-memory.mjs"),
+    })
+    assert.equal(npmGlobalMode.mode, "npm-global")
+    const npmGlobalRes = upgradeCli({
+      repoDir: npmGlobalDir,
+      env,
+      entryScript: path.join(npmGlobalDir, "bin", "uni-memory.mjs"),
+    })
+    assert.equal(npmGlobalRes.mode, "npm-global")
+    assert.equal(npmGlobalRes.pulled, false)
+    assert.ok(npmGlobalRes.messages.some((m) => m.includes("npm install -g uni-memory@latest")))
+    assert.ok(npmGlobalRes.messages.some((m) => m.includes("git+https://github.com/JosephusZhou/uni-memory.git")))
+
+    // 4. local-link：~/.local/bin/uni-memory 软链到独立开发源码目录
+    const devRepo = path.join(tmp, "dev-repo")
+    fs.mkdirSync(path.join(devRepo, "bin"), { recursive: true })
+    fs.mkdirSync(path.join(devRepo, ".git"), { recursive: true })
+    const devEntry = path.join(devRepo, "bin", "uni-memory.mjs")
+    fs.writeFileSync(devEntry, "#!/usr/bin/env node\n", "utf8")
+    fs.symlinkSync(devEntry, env.cliBinPath)
+    const localLinkMode = detectInstallMode({ repoDir: devRepo, env, entryScript: env.cliBinPath })
+    assert.equal(localLinkMode.mode, "local-link")
+    const localLinkRes = upgradeCli({ repoDir: devRepo, env, entryScript: env.cliBinPath })
+    assert.equal(localLinkRes.mode, "local-link")
+    assert.equal(localLinkRes.pulled, false)
+    assert.ok(localLinkRes.messages.some((m) => m.includes("跳过自动 git pull")))
+    assert.throws(() => upgradeCli({ repoDir: devRepo, env, entryScript: env.cliBinPath, ref: "main" }), /不支持通过 --ref/)
+
+    // 4b. Windows install.ps1 --link 相对路径 shim 也能识别为 local-link
+    fs.unlinkSync(env.cliBinPath)
+    const relWinEntry = path.relative(env.binDir, devEntry).replaceAll("/", "\\")
+    fs.writeFileSync(path.join(env.binDir, "uni-memory.cmd"), `@echo off\r\nnode "%~dp0${relWinEntry}" %*\r\n`, "utf8")
+    const relShimMode = detectInstallMode({ repoDir: devRepo, env, entryScript: devEntry })
+    assert.equal(relShimMode.mode, "local-link")
+
+    // 5. npm-link：npm prefix/bin/uni-memory 软链到独立开发源码目录
+    const npmBin = path.join(tmp, "npm-prefix", "bin", "uni-memory")
+    fs.mkdirSync(path.dirname(npmBin), { recursive: true })
+    fs.symlinkSync(devEntry, npmBin)
+    const npmLinkMode = detectInstallMode({ repoDir: devRepo, env, entryScript: npmBin })
+    assert.equal(npmLinkMode.mode, "npm-link")
+    const npmLinkRes = upgradeCli({ repoDir: devRepo, env, entryScript: npmBin })
+    assert.equal(npmLinkRes.mode, "npm-link")
+    assert.equal(npmLinkRes.pulled, false)
+    assert.ok(npmLinkRes.messages.some((m) => m.includes("npm uninstall -g uni-memory")))
   })
 })

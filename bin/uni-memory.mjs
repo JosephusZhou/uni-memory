@@ -29,7 +29,7 @@ export function printHelp() {
   uninstall [-g]     卸载接入（-g 全局卸载，默认保留 CLI；不带 -g 清理项目规则与旧版 v1 遗留）
   init               在当前项目初始化并启用 docs/memory/（可选 --install-git-hook）
   update [-g]        从当前已装 CLI 同步刷新全局（-g）或项目模板与技能
-  upgrade            拉取最新版 CLI（Git 安装）并自动刷新全局技能与提示词
+  upgrade            按安装方式升级 CLI（Git 自动拉取 / npm 输出命令）并刷新全局资产
   agents             查看支持的 Agent、本机检测结果与全局接入状态
   doctor [-g]        体检全局软链与提示词（-g）或当前项目记忆与旧版冲突
 

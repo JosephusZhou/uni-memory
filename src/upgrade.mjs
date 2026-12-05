@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
-import { PACKAGE_ROOT, resolveEnv } from "./paths.mjs"
+import { PACKAGE_ROOT, detectInstallMode, resolveEnv } from "./paths.mjs"
 
 function git(cwd, args) {
   return execFileSync("git", args, {
@@ -39,13 +39,15 @@ function parseUpgradeFlags(argv) {
 export function upgradeCli({
   repoDir = PACKAGE_ROOT,
   env,
+  entryScript = process.argv[1],
   ref = null,
   refreshOnly = false,
   dryRun = false,
 } = {}) {
   const resolvedEnv = env || resolveEnv()
   const dir = path.resolve(repoDir)
-  const isGitRepo = fs.existsSync(path.join(dir, ".git"))
+  const installInfo = detectInstallMode({ repoDir: dir, env: resolvedEnv, entryScript })
+  const isGitRepo = installInfo.isGitRepo
   let pulled = false
   let beforeRev = null
   let afterRev = null
@@ -53,60 +55,90 @@ export function upgradeCli({
   const messages = []
 
   if (!refreshOnly) {
-    if (!isGitRepo) {
-      messages.push(`当前安装目录（${dir}）不是 Git 仓库（可能通过 npm 全局安装）。`)
-      messages.push("请运行 `npm install -g uni-memory@latest` 升级 CLI，然后运行 `uni-memory update -g` 刷新全局资产。")
-      return { ok: true, isGitRepo: false, pulled: false, refreshed: false, messages }
+    if (installInfo.mode === "npm-global") {
+      messages.push(`当前安装方式：${installInfo.label}（${installInfo.packageRoot}）。`)
+      messages.push("为避免包管理器权限或平台文件锁问题，请手动执行以下升级命令：")
+      messages.push("  npm install -g uni-memory@latest")
+      messages.push("  （若通过 GitHub 仓库安装，请改用：npm install -g git+https://github.com/JosephusZhou/uni-memory.git）")
+      messages.push("升级完成后请运行 `uni-memory update -g` 刷新全局技能与提示词。")
+      return { ok: true, mode: installInfo.mode, isGitRepo: false, pulled: false, refreshed: false, messages }
     }
 
-    const dirty = git(dir, ["status", "--porcelain"])
-    if (dirty) {
-      throw new Error(
-        `升级中止：安装目录 ${dir} 存在未提交改动。请先清理或暂存本地改动后再重试，或使用 --refresh-only 仅刷新全局资产。`,
-      )
+    if (installInfo.mode === "local-copy") {
+      messages.push(`当前安装方式：${installInfo.label}（${installInfo.packageRoot}，无 .git 目录）。`)
+      messages.push("请回到原源码目录拉取最新代码后重新运行 `bash install.sh`（Windows 运行 `install.ps1`），或改用远程安装后即可使用 `uni-memory upgrade`。")
+      messages.push("如仅需刷新全局技能与提示词，请运行 `uni-memory update -g`。")
+      return { ok: true, mode: installInfo.mode, isGitRepo: false, pulled: false, refreshed: false, messages }
     }
 
-    beforeRev = git(dir, ["rev-parse", "--short", "HEAD"])
-    if (dryRun) {
-      messages.push(`干跑：将在 ${dir} 执行 git fetch 与 pull${ref ? `（目标 ref：${ref}）` : ""}`)
-    } else {
-      git(dir, ["fetch", "--tags", "--prune", "origin"])
+    if (installInfo.mode === "unknown" || !isGitRepo) {
+      messages.push(`当前安装目录（${dir}）不是 Git 仓库（可能通过 npm 全局安装或压缩包安装）。`)
+      messages.push("若通过 npm 安装，请运行 `npm install -g uni-memory@latest` 升级 CLI，然后运行 `uni-memory update -g` 刷新全局资产。")
+      return { ok: true, mode: installInfo.mode, isGitRepo: false, pulled: false, refreshed: false, messages }
+    }
+
+    if (installInfo.mode === "npm-link" || installInfo.mode === "local-link") {
       if (ref) {
-        // 兼容旧的 --single-branch 浅克隆：显式拉取目标 ref
-        try {
-          git(dir, ["fetch", "origin", ref])
-        } catch {
-          // 可能是本地已存在的 commit/tag，继续尝试 checkout
-        }
-        let hasRemoteBranch = false
-        try {
-          git(dir, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${ref}`])
-          hasRemoteBranch = true
-        } catch {
-          hasRemoteBranch = false
-        }
-        if (hasRemoteBranch) {
-          git(dir, ["checkout", "-B", ref, `origin/${ref}`])
-        } else {
-          git(dir, ["checkout", ref])
-        }
-        // 若目标是本地分支且存在对应远程分支，尝试 fast-forward 拉取
-        try {
-          git(dir, ["symbolic-ref", "-q", "HEAD"])
-          git(dir, ["pull", "--ff-only", "origin", ref])
-        } catch {
-          // detached HEAD（如 tag 或 commit）无需 pull
-        }
-      } else {
-        git(dir, ["pull", "--ff-only"])
+        throw new Error(
+          `当前安装方式为${installInfo.label}，不支持通过 --ref ${ref} 切换分支；请在源码目录（${installInfo.packageRoot}）自行使用 git checkout。`,
+        )
       }
-      afterRev = git(dir, ["rev-parse", "--short", "HEAD"])
-      pulled = true
-      messages.push(
-        beforeRev === afterRev
-          ? `CLI 已是最新版本（${afterRev}）`
-          : `CLI 已更新：${beforeRev} -> ${afterRev}`,
-      )
+      messages.push(`当前安装方式：${installInfo.label}（源码目录：${installInfo.packageRoot}）。`)
+      messages.push("已跳过自动 git pull，避免覆盖本地开发分支；请自行在源码目录更新代码。")
+      if (installInfo.mode === "npm-link") {
+        messages.push("如需解除 npm 全局链接，可手动执行：")
+        messages.push("  npm uninstall -g uni-memory")
+      }
+    } else {
+      const dirty = git(dir, ["status", "--porcelain"])
+      if (dirty) {
+        throw new Error(
+          `升级中止：安装目录 ${dir} 存在未提交改动。请先清理或暂存本地改动后再重试，或使用 --refresh-only 仅刷新全局资产。`,
+        )
+      }
+
+      beforeRev = git(dir, ["rev-parse", "--short", "HEAD"])
+      if (dryRun) {
+        messages.push(`干跑：将在 ${dir} 执行 git fetch 与 pull${ref ? `（目标 ref：${ref}）` : ""}`)
+      } else {
+        git(dir, ["fetch", "--tags", "--prune", "origin"])
+        if (ref) {
+          // 兼容旧的 --single-branch 浅克隆：显式拉取目标 ref
+          try {
+            git(dir, ["fetch", "origin", ref])
+          } catch {
+            // 可能是本地已存在的 commit/tag，继续尝试 checkout
+          }
+          let hasRemoteBranch = false
+          try {
+            git(dir, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${ref}`])
+            hasRemoteBranch = true
+          } catch {
+            hasRemoteBranch = false
+          }
+          if (hasRemoteBranch) {
+            git(dir, ["checkout", "-B", ref, `origin/${ref}`])
+          } else {
+            git(dir, ["checkout", ref])
+          }
+          // 若目标是本地分支且存在对应远程分支，尝试 fast-forward 拉取
+          try {
+            git(dir, ["symbolic-ref", "-q", "HEAD"])
+            git(dir, ["pull", "--ff-only", "origin", ref])
+          } catch {
+            // detached HEAD（如 tag 或 commit）无需 pull
+          }
+        } else {
+          git(dir, ["pull", "--ff-only"])
+        }
+        afterRev = git(dir, ["rev-parse", "--short", "HEAD"])
+        pulled = true
+        messages.push(
+          beforeRev === afterRev
+            ? `CLI 已是最新版本（${afterRev}）`
+            : `CLI 已更新：${beforeRev} -> ${afterRev}`,
+        )
+      }
     }
   }
 
@@ -146,6 +178,7 @@ export function upgradeCli({
 
   return {
     ok: true,
+    mode: installInfo.mode,
     isGitRepo,
     pulled,
     beforeRev,
@@ -158,13 +191,13 @@ export function upgradeCli({
 export async function runUpgradeCommand(rawArgs = [], options = {}) {
   const flags = parseUpgradeFlags(rawArgs)
   if (flags.help) {
-    console.log(`uni-memory upgrade — 升级本机 CLI 并自动刷新全局技能与提示词
+    console.log(`uni-memory upgrade — 按安装方式升级 CLI（Git 自动拉取 / npm 输出命令）并刷新全局资产
 
 用法：
   uni-memory upgrade [选项]
 
 选项：
-  --ref <branch|tag>    切换到指定分支或标签
+  --ref <branch|tag>    切换到指定分支或标签（仅 Git 克隆模式支持）
   --refresh-only        不拉取 Git，仅刷新全局资产
   --dry-run             仅预览将要执行的步骤
   -h, --help            显示帮助`)
@@ -179,6 +212,6 @@ export async function runUpgradeCommand(rawArgs = [], options = {}) {
     dryRun: Boolean(flags.dryRun),
   })
   for (const msg of res.messages) {
-    console.log(`✔ ${msg}`)
+    console.log(msg.startsWith("  ") ? msg : `✔ ${msg}`)
   }
 }
