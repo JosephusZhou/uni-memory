@@ -1,0 +1,8 @@
+.DS_Store
+AGENTS.md
+.agents
+.claude
+.codex
+.pi
+openspec/
+docs/memory/

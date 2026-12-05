@@ -1,0 +1,391 @@
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { afterEach, describe, it } from "node:test"
+import { fileURLToPath } from "node:url"
+
+import { resolveEnv } from "../src/paths.mjs"
+import { supportsSqlite } from "../src/storage-sqlite.mjs"
+import { upgradeCli } from "../src/upgrade.mjs"
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+const CLI_BIN = path.join(REPO_ROOT, "bin", "uni-memory.mjs")
+const INSTALL_SH = path.join(REPO_ROOT, "install.sh")
+const temps = []
+
+function makeTempDir(prefix = "um-cli-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  temps.push(dir)
+  return dir
+}
+
+function runBin(args, { cwd = REPO_ROOT, homeDir, expectFail = false } = {}) {
+  const env = {
+    ...process.env,
+    ...(homeDir
+      ? {
+          HOME: homeDir,
+          UNI_MEMORY_TEST_HOME: homeDir,
+          UNI_MEMORY_HOME: path.join(homeDir, ".local", "share", "uni-memory"),
+          UNI_MEMORY_BIN_DIR: path.join(homeDir, ".local", "bin"),
+        }
+      : {}),
+  }
+  try {
+    const stdout = execFileSync(process.execPath, [CLI_BIN, ...args], {
+      cwd,
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    if (expectFail) assert.fail(`Expected command to fail: ${args.join(" ")}`)
+    return { code: 0, stdout, stderr: "" }
+  } catch (err) {
+    if (!expectFail) {
+      assert.fail(`Command failed (${err.status}): ${args.join(" ")}\nSTDOUT: ${err.stdout}\nSTDERR: ${err.stderr}`)
+    }
+    return { code: err.status ?? 1, stdout: err.stdout ?? "", stderr: err.stderr ?? "" }
+  }
+}
+
+function git(cwd, args) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
+}
+
+afterEach(() => {
+  while (temps.length) {
+    fs.rmSync(temps.pop(), { recursive: true, force: true })
+  }
+})
+
+describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", () => {
+  it("bin/uni-memory.mjs 支持 --version / --help / 未知命令报错，并串联全生命周期子命令", () => {
+    const home = makeTempDir("um-e2e-home-")
+    const proj = makeTempDir("um-e2e-proj-")
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true })
+    fs.mkdirSync(path.join(home, ".pi"), { recursive: true })
+
+    assert.match(runBin(["--version"], { homeDir: home }).stdout.trim(), /^\d+\.\d+\.\d+$/)
+    const helpOut = runBin(["--help"], { homeDir: home }).stdout
+    assert.match(helpOut, /uni-memory/)
+    assert.match(helpOut, /\bget\b/)
+    assert.match(helpOut, /\bedit\b/)
+    assert.match(helpOut, /\bclean\b/)
+
+    const bad = runBin(["no-such-cmd"], { homeDir: home, expectFail: true })
+    assert.equal(bad.code, 1)
+    assert.match(bad.stderr, /未知命令/)
+
+    // 1. agents --json
+    const agentsBefore = JSON.parse(runBin(["agents", "--json"], { homeDir: home }).stdout)
+    assert.deepEqual(new Set(agentsBefore.detectedAgentIds), new Set(["claude-code", "pi"]))
+
+    // 2. install -g --yes
+    runBin(["install", "-g", "--yes"], { homeDir: home })
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "uni-memory", "SKILL.md")), true)
+    assert.equal(fs.lstatSync(path.join(home, ".claude", "skills", "uni-memory")).isSymbolicLink(), true)
+    assert.equal(fs.existsSync(path.join(home, ".pi", "agent", "AGENTS.md")), true)
+
+    // 3. doctor -g 通过
+    runBin(["doctor", "-g"], { homeDir: home })
+
+    // 4. init + new + context + search + check + doctor（项目级）
+    runBin(["init", "--target", proj], { cwd: proj, homeDir: home })
+    runBin(
+      [
+        "new",
+        "--title",
+        "测试 CLI 全局安装后直接写记忆",
+        "--type",
+        "pitfall",
+        "--tags",
+        "cli,global",
+        "--sources",
+        "src/app.ts",
+        "--root",
+        proj,
+      ],
+      { cwd: proj, homeDir: home },
+    )
+    const searchOut = runBin(["search", "全局安装", "--brief", "--root", proj], { cwd: proj, homeDir: home }).stdout
+    assert.match(searchOut, /测试 CLI 全局安装后直接写记忆/)
+    const ctxOut = runBin(["context", "src/app.ts", "--root", proj], { cwd: proj, homeDir: home }).stdout
+    assert.match(ctxOut, /测试 CLI 全局安装后直接写记忆/)
+    // 源文件路径不存在会产生 check 警告但不产生错误
+    runBin(["doctor", "--target", proj], { cwd: proj, homeDir: home })
+
+    // 5. uninstall（项目级）与 uninstall -g（全局级）
+    runBin(["uninstall", "--target", proj, "--yes"], { cwd: proj, homeDir: home })
+    assert.equal(fs.existsSync(path.join(proj, "docs", "memory")), true)
+    runBin(["uninstall", "-g", "--yes"], { homeDir: home })
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "uni-memory")), false)
+  })
+
+  it("install.sh 本地默认复制到 UNI_MEMORY_HOME，--link 指向源码，PATH 缺失时打印提示", () => {
+    const home = makeTempDir("um-sh-home-")
+    const installHome = path.join(home, ".local", "share", "uni-memory")
+    const binDir = path.join(home, ".local", "bin")
+    const out = execFileSync("bash", [INSTALL_SH], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        HOME: home,
+        UNI_MEMORY_HOME: installHome,
+        UNI_MEMORY_BIN_DIR: binDir,
+        PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      },
+      encoding: "utf8",
+    })
+    assert.match(out, /已安装/)
+    assert.match(out, /PATH 未包含/)
+    const installedBin = path.join(binDir, "uni-memory")
+    assert.equal(fs.lstatSync(installedBin).isSymbolicLink(), true)
+    assert.equal(fs.realpathSync(installedBin), fs.realpathSync(path.join(installHome, "bin", "uni-memory.mjs")))
+    assert.equal(fs.existsSync(path.join(installHome, ".git")), false, "默认本地安装不复制 .git 垃圾")
+    const ver = execFileSync(installedBin, ["--version"], { encoding: "utf8" }).trim()
+    assert.match(ver, /^\d+\.\d+\.\d+$/)
+
+    // --link 开发模式直接指向本地源码目录
+    execFileSync("bash", [INSTALL_SH, "--link"], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        HOME: home,
+        UNI_MEMORY_HOME: installHome,
+        UNI_MEMORY_BIN_DIR: binDir,
+      },
+      encoding: "utf8",
+    })
+    assert.equal(fs.realpathSync(installedBin), fs.realpathSync(CLI_BIN))
+  })
+
+  it("upgrade 拒绝脏工作区；工作区干净时从 bare 仓库拉取更新并自动刷新全局 Skill", () => {
+    const tmp = makeTempDir("um-upg-")
+    const home = path.join(tmp, "home")
+    const bare = path.join(tmp, "origin.git")
+    const work = path.join(tmp, "work")
+    const installedRepo = path.join(home, ".local", "share", "uni-memory")
+    fs.mkdirSync(home, { recursive: true })
+    fs.mkdirSync(bare, { recursive: true })
+
+    // 1. 初始化 bare 仓库与初始提交（包含最小可运行的当前 CLI 代码）
+    git(bare, ["init", "--bare"])
+    git(tmp, ["clone", bare, work])
+    git(work, ["config", "user.email", "test@example.com"])
+    git(work, ["config", "user.name", "Test"])
+
+    for (const rel of ["package.json", "bin", "src", "skill", "assets"]) {
+      fs.cpSync(path.join(REPO_ROOT, rel), path.join(work, rel), { recursive: true })
+    }
+    git(work, ["add", "."])
+    git(work, ["commit", "-m", "v1"])
+    const branch = git(work, ["rev-parse", "--abbrev-ref", "HEAD"])
+    git(work, ["push", "origin", branch])
+
+    // 2. 克隆到 installedRepo 并先执行全局安装
+    fs.mkdirSync(path.dirname(installedRepo), { recursive: true })
+    git(tmp, ["clone", bare, installedRepo])
+    const env = resolveEnv({ homeDir: home, cliHome: installedRepo })
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true })
+    execFileSync(process.execPath, [path.join(installedRepo, "bin", "uni-memory.mjs"), "install", "-g", "--agents", "claude-code", "--yes"], {
+      cwd: installedRepo,
+      env: { ...process.env, HOME: home, UNI_MEMORY_TEST_HOME: home },
+      encoding: "utf8",
+    })
+
+    // 3. 向远端推送一次更新（改动 skill/SKILL.md）
+    fs.appendFileSync(path.join(work, "skill", "SKILL.md"), "\n<!-- UPGRADE_MARKER_V201 -->\n", "utf8")
+    git(work, ["add", "skill/SKILL.md"])
+    git(work, ["commit", "-m", "v201"])
+    git(work, ["push", "origin", branch])
+
+    // 4. 脏工作区应中止升级
+    const dirtyFile = path.join(installedRepo, "dirty.tmp")
+    fs.writeFileSync(dirtyFile, "uncommitted", "utf8")
+    assert.throws(() => upgradeCli({ repoDir: installedRepo, env }), /未提交改动/)
+    fs.unlinkSync(dirtyFile)
+
+    // 5. 清理后升级：拉取最新提交并自动刷新 ~/.agents/skills/uni-memory/SKILL.md
+    const res = upgradeCli({ repoDir: installedRepo, env })
+    assert.equal(res.pulled, true)
+    assert.equal(res.refreshed, true)
+    assert.notEqual(res.beforeRev, res.afterRev)
+    const syncedSkill = fs.readFileSync(path.join(home, ".agents", "skills", "uni-memory", "SKILL.md"), "utf8")
+    assert.match(syncedSkill, /UPGRADE_MARKER_V201/)
+
+    // 6. 非 git 目录升级应优雅返回升级指引而不报错
+    const nonGitDir = makeTempDir("um-nongit-")
+    const nonGitRes = upgradeCli({ repoDir: nonGitDir, env })
+    assert.equal(nonGitRes.isGitRepo, false)
+    assert.ok(nonGitRes.messages.some((m) => m.includes("npm install -g")))
+  })
+
+  it("update -g 与 install -g --refresh 不自动新增未接入 Agent，非交互卸载缺 --yes 时拒绝执行", () => {
+    const home = makeTempDir("um-guard-home-")
+    const proj = makeTempDir("um-guard-proj-")
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true })
+    fs.mkdirSync(path.join(home, ".pi"), { recursive: true })
+
+    // 仅接入 claude-code，不接入 pi
+    runBin(["install", "-g", "--agents", "claude-code", "--yes"], { homeDir: home })
+    assert.equal(fs.existsSync(path.join(home, ".pi", "agent", "AGENTS.md")), false)
+
+    // update -g 与 install -g --refresh 均不得擅自接入未选的 pi
+    runBin(["update", "-g"], { homeDir: home })
+    assert.equal(fs.existsSync(path.join(home, ".pi", "agent", "AGENTS.md")), false)
+    runBin(["install", "-g", "--refresh", "--yes"], { homeDir: home })
+    assert.equal(fs.existsSync(path.join(home, ".pi", "agent", "AGENTS.md")), false)
+
+    // 非交互模式不传 --yes 时，全局/项目卸载都必须拒绝执行并保留原文件
+    const gRefused = runBin(["uninstall", "-g"], { homeDir: home, expectFail: true })
+    assert.equal(gRefused.code, 1)
+    assert.match(gRefused.stderr, /--yes/)
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "uni-memory", "SKILL.md")), true)
+
+    runBin(["install", "--target", proj, "--agents", "claude-code", "--yes"], { cwd: proj, homeDir: home })
+    const pRefused = runBin(["uninstall", "--target", proj], { cwd: proj, homeDir: home, expectFail: true })
+    assert.equal(pRefused.code, 1)
+    assert.match(pRefused.stderr, /--yes/)
+    assert.equal(fs.existsSync(path.join(proj, "AGENTS.md")), true)
+  })
+
+  it("install.sh 远程模式克隆 git 仓库安装，且缺少 node 时以非零码退出", () => {
+    const tmp = makeTempDir("um-sh-remote-")
+    const home = path.join(tmp, "home")
+    const bare = path.join(tmp, "origin.git")
+    const work = path.join(tmp, "work")
+    const installHome = path.join(home, ".local", "share", "uni-memory")
+    const binDir = path.join(home, ".local", "bin")
+    fs.mkdirSync(home, { recursive: true })
+    fs.mkdirSync(bare, { recursive: true })
+
+    git(bare, ["init", "--bare"])
+    git(tmp, ["clone", bare, work])
+    git(work, ["config", "user.email", "test@example.com"])
+    git(work, ["config", "user.name", "Test"])
+    for (const rel of ["package.json", "bin", "src", "skill", "assets", "install.sh"]) {
+      fs.cpSync(path.join(REPO_ROOT, rel), path.join(work, rel), { recursive: true })
+    }
+    git(work, ["add", "."])
+    git(work, ["commit", "-m", "init"])
+    const branch = git(work, ["rev-parse", "--abbrev-ref", "HEAD"])
+    git(work, ["push", "origin", branch])
+
+    const out = execFileSync("bash", [INSTALL_SH], {
+      cwd: tmp,
+      env: {
+        ...process.env,
+        HOME: home,
+        UNI_MEMORY_REMOTE: "1",
+        UNI_MEMORY_REPO: bare,
+        UNI_MEMORY_REF: branch,
+        UNI_MEMORY_HOME: installHome,
+        UNI_MEMORY_BIN_DIR: binDir,
+      },
+      encoding: "utf8",
+    })
+    assert.match(out, /uni-memory install -g/)
+    assert.equal(fs.existsSync(path.join(installHome, ".git")), true)
+    assert.equal(fs.lstatSync(path.join(binDir, "uni-memory")).isSymbolicLink(), true)
+
+    // 缺少 node 时报错退出
+    assert.throws(
+      () =>
+        execFileSync("/bin/bash", [INSTALL_SH], {
+          cwd: REPO_ROOT,
+          env: { HOME: home, PATH: "/nonexistent" },
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }),
+      (err) => err.status !== 0 && /Node\.js >= 18/.test(String(err.stderr)),
+    )
+
+    // 远程浅克隆后新增分支并切换到新分支（验证 --no-single-branch 与 upgrade --ref）
+    git(work, ["checkout", "-b", "dev"])
+    fs.appendFileSync(path.join(work, "skill", "SKILL.md"), "\n<!-- DEV_BRANCH_MARKER -->\n", "utf8")
+    git(work, ["add", "skill/SKILL.md"])
+    git(work, ["commit", "-m", "dev branch commit"])
+    git(work, ["push", "origin", "dev"])
+
+    const env = resolveEnv({ homeDir: home, cliHome: installHome, binDir })
+    const upgDev = upgradeCli({ repoDir: installHome, env, ref: "dev" })
+    assert.equal(upgDev.pulled, true)
+    assert.match(fs.readFileSync(path.join(installHome, "skill", "SKILL.md"), "utf8"), /DEV_BRANCH_MARKER/)
+
+    // install.sh 默认本地复制：目标与源码同目录时绝不删光自己
+    const sameDirCopy = execFileSync("bash", [path.join(installHome, "install.sh")], {
+      cwd: installHome,
+      env: {
+        ...process.env,
+        HOME: home,
+        UNI_MEMORY_HOME: installHome,
+        UNI_MEMORY_BIN_DIR: binDir,
+      },
+      encoding: "utf8",
+    })
+    assert.match(sameDirCopy, /跳过复制/)
+    assert.equal(fs.existsSync(path.join(installHome, "bin", "uni-memory.mjs")), true)
+  })
+
+  it("未知选项与缺值选项立即报错拦截，避免静默误执行", () => {
+    const home = makeTempDir("um-flags-home-")
+    const proj = makeTempDir("um-flags-proj-")
+
+    const badDryRun = runBin(["uninstall", "-g", "--dryrun", "--yes"], { homeDir: home, expectFail: true })
+    assert.match(badDryRun.stderr, /未知选项/)
+
+    const missingAgents = runBin(["install", "-g", "--agents", "--yes"], { homeDir: home, expectFail: true })
+    assert.match(missingAgents.stderr, /缺少参数值/)
+
+    const missingTarget = runBin(["init", "--target", "--dry-run"], { cwd: proj, homeDir: home, expectFail: true })
+    assert.match(missingTarget.stderr, /缺少目录参数/)
+    assert.equal(fs.existsSync(path.join(proj, "--dry-run")), false)
+
+    const badUpgrade = runBin(["upgrade", "--bogus"], { homeDir: home, expectFail: true })
+    assert.match(badUpgrade.stderr, /未知选项/)
+
+    const badStorage = runBin(["init", "--target", proj, "--storage", "mysql"], { cwd: proj, homeDir: home, expectFail: true })
+    assert.match(badStorage.stderr, /--storage/)
+  })
+
+  it("init --storage sqlite 端到端闭环（init -> new --body -> get -> edit -> search -> check -> doctor）", { skip: !supportsSqlite() }, () => {
+    const home = makeTempDir("um-e2e-sqlite-home-")
+    const proj = makeTempDir("um-e2e-sqlite-proj-")
+    fs.mkdirSync(path.join(home, ".pi"), { recursive: true })
+    runBin(["install", "-g", "--yes"], { homeDir: home })
+
+    const initOut = runBin(["init", "--target", proj, "--storage", "sqlite"], { cwd: proj, homeDir: home })
+    assert.match(initOut.stdout, /sqlite/)
+    assert.equal(fs.existsSync(path.join(proj, "docs", "memory", "memory.db")), true)
+    assert.equal(fs.existsSync(path.join(proj, "docs", "memory", ".gitignore")), true)
+
+    runBin(
+      [
+        "new",
+        "--root",
+        proj,
+        "--title",
+        "SQLite 端到端缓存约定",
+        "--type",
+        "convention",
+        "--tags",
+        "sqlite,cache",
+        "--body",
+        "## 结论\n\n通过 CLI 一步写入并校验。",
+      ],
+      { cwd: proj, homeDir: home },
+    )
+    const searchJson = JSON.parse(runBin(["search", "--root", proj, "缓存", "--json"], { cwd: proj, homeDir: home }).stdout)
+    assert.equal(searchJson.total, 1)
+    const id = searchJson.items[0].id
+
+    const got = JSON.parse(runBin(["get", "--root", proj, id, "--json"], { cwd: proj, homeDir: home }).stdout)
+    assert.match(got.body, /通过 CLI 一步写入/)
+
+    runBin(["edit", "--root", proj, id, "--append-log", "端到端补充记录"], { cwd: proj, homeDir: home })
+    runBin(["check", "--root", proj], { cwd: proj, homeDir: home })
+    runBin(["doctor", "--target", proj], { cwd: proj, homeDir: home })
+  })
+})

@@ -1,0 +1,116 @@
+---
+name: uni-memory
+description: 在已初始化 docs/memory/ 的项目中，于开发任务开始前检索项目记忆，并在完成功能开发、修复缺陷、重构、依赖升级或技术决策后，通过记忆闸门判断是否值得沉淀为可复用的项目记忆（根因、取舍、约定、第三方行为、验证命令），使用 uni-memory CLI 写入项目根目录 docs/memory 并更新索引。用于跨会话、跨 Agent 保留项目知识。
+---
+
+# Uni Memory
+
+把这次踩过的坑、做过的取舍、验证过的命令，变成项目里可检索、可审查、可跨 Agent 复用的记忆。记忆只落在项目目录的 `docs/memory/`，不写入任何 Agent 的私有记忆。
+
+## 启用前提
+
+- **仅在项目根目录存在 `docs/memory/` 时启用**（由 `uni-memory init` 初始化）。
+- 若当前仓库没有 `docs/memory/`，**完全跳过本技能**：不要自动创建 `docs/memory/`，也不要在回复中提“本次无可复用记忆”，除非用户明确要求初始化或记录项目记忆。
+
+## 何时使用
+
+**任务开始时，先检索**
+
+- 用户提到某个模块、功能、历史缺陷、第三方服务，或说“之前不是这样”“按之前的约定”。
+- 你要改动一个不熟悉的目录、配置、数据模型、部署流程。
+- 准备做技术选型，或准备推翻旧方案。
+
+**任务结束时，再沉淀**
+
+- 完成一个功能、修复一个缺陷、做了一次重构/迁移/依赖升级。
+- 排查超过 10 分钟才定位根因，或走了明显的弯路。
+- 做出“为什么选 A 不选 B”的决定。
+- 发现第三方库、平台、API 的非显而易见行为。
+- 用户纠正了你的做法，或补充了项目约定。
+
+**不要触发**
+
+- 纯问答、查资料、解释代码，没有产生新事实。
+- 只是格式化、重命名、跑一次普通测试。
+- 知识是通用的（语言语法、框架官方文档已经写清楚）。
+- 结论没有证据，只是猜测。
+
+## 硬性规则
+
+1. **位置固定**：所有项目记忆统一通过 `uni-memory` CLI 落在 `docs/memory/`（支持 `markdown` 文件与 `sqlite` 单文件数据库两种后端，由 `docs/memory/config.json` 决定）。不写到其他目录，不写 Agent 私有记忆。
+2. **一条记忆一个结论**：两个独立结论拆成两条记忆；不要把一次任务写成流水账。
+3. **先查重再写**：先用 `uni-memory search` 搜关键词；同一主题用 `uni-memory edit <id>` 更新旧记忆，不新建重复条目。
+4. **必须有证据**：文件路径、符号名、报错原文、版本号、验证命令，至少有一项可复核。
+5. **不写秘密**：密钥、密码、Cookie、Token、个人数据一律不写；用 `{env:NAME}` 或占位符。
+6. **不贴大段代码**：超过 20 行的代码用“文件路径 + 符号/函数名”指代。
+7. **低置信不写**：没验证过的猜测不落盘；确有价值时标 `confidence: low`，并写清验证缺口。
+8. **优先走 CLI 读写**：统一使用 `uni-memory context / search / get / new / edit / check`，不手改生成的 `INDEX.md` / `HISTORY.md`（SQLite 模式为实时索引）。
+9. **每次最多 1–2 条**：宁可少写，不要为了完成任务硬凑。
+10. **冲突时以代码为准**：记忆和当前代码不一致，先信代码，再把记忆标为 `stale` 或更新。
+
+## 工作流
+
+> 下面的命令默认在项目根目录执行；如果当前目录不是根目录，加 `--root <项目根>`。以下命令在 Markdown 与 SQLite 模式下完全通用。
+
+### A. 开始任务：先检索，再动手
+
+1. 检查 `docs/memory/` 是否存在；不存在就直接跳过。
+2. 优先按即将改动的文件做上下文预取，或用关键词检索（支持中文 2 字词与 `--brief` 摘要），按需通过 `uni-memory get <id>` 打开最多 3 条最相关的记忆：
+
+   ```bash
+   uni-memory context src/auth/session.ts --git-diff
+   uni-memory search "<模块/报错/技术名>" --brief --limit 5
+   uni-memory get <id>
+   ```
+
+3. 如果记忆和当前代码冲突，以代码为准，并在本次任务中用 `edit` / `supersede` / `stale` / `touch` 修正记忆。
+4. 回复中用到某条记忆时，注明记忆 ID 或来源位置，方便追溯。
+
+### B. 结束任务：过“记忆闸门”
+
+在写最终回复前，逐条问自己：
+
+1. 未来的 Agent/同事会不会为这件事再浪费一次时间？
+2. 它是项目相关的、非显而易见的吗？
+3. 它会不会改变下一次实现/排查的选择？
+4. 我能不能给出可复核的证据？
+5. 它是否不含秘密、不是流水账？
+
+**5 个都答“是”才写。** 有任何一项否，就回复“本次无可复用记忆”，不要硬写。
+
+### C. 写记忆
+
+1. 选类型（`decision` | `pitfall` | `convention` | `command` | `integration` | `domain`）。
+2. 查重：`uni-memory search` 已有同主题 → 用 `uni-memory get <id>` 查看后，通过 `uni-memory edit <id> --body "..." --append-log "..."` 更新旧记忆；否则新建。
+3. 用 CLI 一步写入完整记忆（自动防泄密、查重并同步索引；正文长时推荐 `--body-file -` 走标准输入）：
+
+   ```bash
+   uni-memory new \
+     --title "一句话结论" \
+     --type pitfall \
+     --scope backend \
+     --tags "auth,cache" \
+     --sources "src/auth/session.ts,src/cache/redis.ts" \
+     --confidence high \
+     --body "## 结论\n\n...\n\n## 关键事实 / 根因\n\n...\n\n## 做法\n\n...\n\n## 边界与验证\n\n..."
+   ```
+
+4. 收尾校验：
+
+   ```bash
+   uni-memory check
+   ```
+
+### D. 审批、置顶、生命周期维护与存储迁移
+
+- 读取 / 编辑：`uni-memory get <id>` / `uni-memory edit <id> [--title ...] [--body ...] [--append-log "..."]`
+- 候选审批：`uni-memory drafts` / `uni-memory approve <id>` / `uni-memory reject <id> [--delete]`
+- 核心铁律：`uni-memory pin <id>` / `uni-memory unpin <id>`
+- 替代 / 过期 / 复核：`uni-memory supersede <旧id> --by <新id>` / `uni-memory stale <id>` / `uni-memory touch <id> [--activate]`
+- 归档清理与健康度：`uni-memory gc [--write]` / `uni-memory stats`
+- 存储后端互转与清理：`uni-memory migrate --to sqlite|markdown`（SQLite 需 Node.js >= 22.5）/ `uni-memory clean [--dry-run]`（清理迁移后残留的旧后端备份）
+
+## 参考文档
+
+- `references/writing-guide.md`：写作模板、好坏例子、各类型写法。
+- `references/retrieval-and-maintenance.md`：检索策略、冲突处理、生命周期、跨 Agent 协作。

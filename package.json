@@ -1,0 +1,50 @@
+{
+  "name": "uni-memory",
+  "version": "2.0.0",
+  "description": "Cross-session, cross-agent project memory CLI and global skill manager",
+  "license": "MIT",
+  "author": "JosephusZhou",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JosephusZhou/uni-memory.git"
+  },
+  "homepage": "https://github.com/JosephusZhou/uni-memory#readme",
+  "bugs": {
+    "url": "https://github.com/JosephusZhou/uni-memory/issues"
+  },
+  "keywords": [
+    "ai-coding",
+    "agent-memory",
+    "project-memory",
+    "cross-agent",
+    "cli",
+    "claude-code",
+    "codex",
+    "cursor",
+    "opencode",
+    "gemini-cli",
+    "sqlite",
+    "fts5",
+    "markdown",
+    "agent-skills"
+  ],
+  "type": "module",
+  "bin": {
+    "uni-memory": "./bin/uni-memory.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "skill/",
+    "assets/",
+    "install.sh",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
