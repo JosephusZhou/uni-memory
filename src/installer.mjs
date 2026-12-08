@@ -194,6 +194,7 @@ function loadProjectPromptBody() {
 
 export function inspectGlobalState(env) {
   const srcFiles = collectSkillFiles(SKILL_SRC_DIR)
+  const globalPromptBody = loadGlobalPromptBody()
   const canonicalExists = fs.existsSync(path.join(env.canonicalGlobalSkillDir, "SKILL.md"))
   const canonicalInSync = canonicalExists && isSkillDirInSync(env.canonicalGlobalSkillDir, srcFiles)
   const detectedIds = new Set(detectHostAgents(env))
@@ -227,7 +228,13 @@ export function inspectGlobalState(env) {
       const text = readTextIfExists(promptPath)
       if (text !== null && hasManagedBlock(text)) {
         promptVersion = getManagedBlockVersion(text)
-        promptStatus = promptVersion === BLOCK_VERSION ? "current" : "outdated"
+        let contentChanged = false
+        try {
+          contentChanged = upsertManagedBlock(text, globalPromptBody).changed
+        } catch {
+          contentChanged = true
+        }
+        promptStatus = promptVersion === BLOCK_VERSION && !contentChanged ? "current" : "outdated"
       } else {
         promptStatus = "missing"
       }
@@ -592,7 +599,8 @@ export function doctorGlobal(env, { repoDir, entryScript, platform = process.pla
 
     if (a.promptPath) {
       if (a.promptStatus === "outdated") {
-        problems.push(`${a.name} 全局提示词块版本过旧（v${a.promptVersion}）：${a.promptPath}（运行 uni-memory update -g 升级）`)
+        const reason = a.promptVersion !== BLOCK_VERSION ? `版本过旧（v${a.promptVersion}）` : "内容已过旧"
+        problems.push(`${a.name} 全局提示词块${reason}：${a.promptPath}（运行 uni-memory update -g 升级）`)
       } else if (a.installed && a.promptStatus === "missing") {
         problems.push(`${a.name} 已接入但全局提示词缺少 uni-memory 块：${a.promptPath}`)
       }
@@ -1236,15 +1244,36 @@ export function doctorProject(projectRoot, env, options = {}) {
     }
   }
 
-  // 检查已有项目旁挂规则版本
+  // 检查已有项目 AGENTS.md 规则块与旁挂规则版本/内容
+  const projectPromptBody = loadProjectPromptBody()
+  const agentsMdContent = readTextIfExists(path.join(root, "AGENTS.md"))
+  if (agentsMdContent !== null && hasManagedBlock(agentsMdContent)) {
+    let outdated = getManagedBlockVersion(agentsMdContent) !== BLOCK_VERSION
+    if (!outdated) {
+      try {
+        outdated = upsertManagedBlock(agentsMdContent, projectPromptBody).changed
+      } catch {
+        outdated = true
+      }
+    }
+    if (outdated) {
+      warnings.push("项目 AGENTS.md 规则块已过旧（运行 uni-memory update 刷新）")
+    }
+  }
+
   const seenRuleFiles = new Set()
   for (const agent of AGENTS) {
-    if (!agent.projectRuleFile || seenRuleFiles.has(agent.projectRuleFile)) continue
+    if (!agent.projectRuleFile || !agent.frontmatterAsset || seenRuleFiles.has(agent.projectRuleFile)) continue
     seenRuleFiles.add(agent.projectRuleFile)
     const rulePath = path.join(root, agent.projectRuleFile)
     const content = readTextIfExists(rulePath)
-    if (content && isManagedSidecarFile(content) && getSidecarVersion(content) !== BLOCK_VERSION) {
-      warnings.push(`项目旁挂规则版本过旧：${agent.projectRuleFile}（运行 uni-memory update 刷新）`)
+    if (!content || !isManagedSidecarFile(content)) continue
+    const frontmatter = fs.readFileSync(path.join(ASSETS_DIR, agent.frontmatterAsset), "utf8")
+    const desired = renderSidecarFile(frontmatter, projectPromptBody)
+    const versionOld = getSidecarVersion(content) !== BLOCK_VERSION
+    if (versionOld || content.replace(/\r\n/g, "\n") !== desired) {
+      const label = versionOld ? "版本过旧" : "内容已过旧"
+      warnings.push(`项目旁挂规则${label}：${agent.projectRuleFile}（运行 uni-memory update 刷新）`)
     }
   }
 

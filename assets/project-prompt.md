@@ -1,3 +1,4 @@
-- 任务开始时先运行 `uni-memory context <目标文件>` 或 `uni-memory search "<关键词>" --brief`，按需通过 `uni-memory get <id>` 查看最多 3 条相关记忆。
-- 结束回复前自检：有可复用、非显而易见、项目相关的记忆（根因、取舍、约定、第三方行为、验证命令）就加载 `uni-memory` 技能并通过 `uni-memory new --body` / `edit` 与 `uni-memory check` 写进 `docs/memory/`；没有就回复“本次无可复用记忆”。不要写进任何 Agent 的私有记忆。
+- 任务开始时静默运行 `uni-memory context <目标文件>` 或 `uni-memory search "<关键词>" --brief`，按需通过 `uni-memory get <id>` 查看最多 3 条相关记忆。
+- 在输出**最终回复之前**先静默完成记忆闸门自检与写入（**禁止先输出主任务结果再在后面继续调用记忆工具**）：有可复用、非显而易见、项目相关的记忆（根因、取舍、约定、第三方行为、验证命令）就加载 `uni-memory` 技能并通过 `uni-memory new --body` / `edit` 与 `uni-memory check` 写入；**严禁绕过 CLI 直接创建或编辑 `docs/memory/*.md`**（CLI 会按配置写入 `memory.db` 或 `.md`），也不要写进任何 Agent 的私有记忆。
+- 不要播报记忆操作过程或复述正文；仅在主任务回复末尾用 1–3 行给出最终结果（如 `记忆：新增/更新 <id>（一句话标题）`，SQLite 模式勿写成 `.md`；无可复用结论时只写 `本次无可复用记忆`）。
 - 完整规则见 `docs/memory/RULES.md`。

@@ -1720,7 +1720,7 @@ function cmdNew(root, args) {
         archive_month: "",
       }),
     )
-    ok(`已创建（${status}，sqlite）：${id}`)
+    ok(`已创建（${status}，sqlite -> ${rel(root, sqliteDbPath(root))}）：${id}`)
   } else {
     let name = `${id}.md`
     while (fs.existsSync(path.join(dir, name))) {
@@ -1916,7 +1916,7 @@ function cmdEdit(root, args) {
         body: nextBody,
       }),
     )
-    ok(`已更新（sqlite）：${entry.id}`)
+    ok(`已更新（sqlite -> ${rel(root, sqliteDbPath(root))}）：${entry.id}`)
     return
   }
 
@@ -2100,7 +2100,7 @@ function cmdReject(root, args) {
         archive_month: "rejected",
       }),
     )
-    ok(`已拒绝并归档（sqlite）：${entry.id}`)
+    ok(`已拒绝并归档（sqlite -> ${rel(root, sqliteDbPath(root))}）：${entry.id}`)
     return
   }
 
@@ -2492,7 +2492,20 @@ export function checkMemory(root, options = {}) {
     }
   }
 
-  if (config.storage !== "sqlite") {
+  if (config.storage === "sqlite") {
+    for (const mdEntry of readMarkdownEntries(root)) {
+      const inDb =
+        ids.has(mdEntry.id) ||
+        archivedIds.has(mdEntry.id) ||
+        ids.has(mdEntry.base) ||
+        archivedIds.has(mdEntry.base)
+      if (!inDb) {
+        errors.push(
+          `SQLite 模式下发现未入库的 .md 文件：${rel(root, mdEntry.file)}（若为误手写请改用 uni-memory new --body 写入 ${rel(root, sqliteDbPath(root))} 后删除；若为迁移废弃备份请直接删除或运行 uni-memory clean）`,
+        )
+      }
+    }
+  } else {
     const file = indexPath(root)
     if (!fs.existsSync(file)) {
       if (entries.length > 0) {

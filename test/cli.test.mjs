@@ -390,7 +390,7 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
     assert.equal(fs.existsSync(path.join(proj, "docs", "memory", "memory.db")), true)
     assert.equal(fs.existsSync(path.join(proj, "docs", "memory", ".gitignore")), true)
 
-    runBin(
+    const newOut = runBin(
       [
         "new",
         "--root",
@@ -406,6 +406,7 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
       ],
       { cwd: proj, homeDir: home },
     )
+    assert.match(newOut.stdout, /docs\/memory\/memory\.db/)
     const searchJson = JSON.parse(runBin(["search", "--root", proj, "缓存", "--json"], { cwd: proj, homeDir: home }).stdout)
     assert.equal(searchJson.total, 1)
     const id = searchJson.items[0].id
@@ -413,7 +414,8 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
     const got = JSON.parse(runBin(["get", "--root", proj, id, "--json"], { cwd: proj, homeDir: home }).stdout)
     assert.match(got.body, /通过 CLI 一步写入/)
 
-    runBin(["edit", "--root", proj, id, "--append-log", "端到端补充记录"], { cwd: proj, homeDir: home })
+    const editOut = runBin(["edit", "--root", proj, id, "--append-log", "端到端补充记录"], { cwd: proj, homeDir: home })
+    assert.match(editOut.stdout, /docs\/memory\/memory\.db/)
     runBin(["check", "--root", proj], { cwd: proj, homeDir: home })
     runBin(["doctor", "--target", proj], { cwd: proj, homeDir: home })
   })

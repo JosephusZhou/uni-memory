@@ -1331,4 +1331,42 @@ sources: []
     )
     assert.equal(fs.existsSync(path.join(unsafeMdDir, "memory.db")), true)
   })
+
+  it("SQLite 模式下 check 拦截未入库的孤立 .md 文件，并放行已入库的旧 .md 备份", { skip: !supportsSqlite() }, () => {
+    const root = makeProject()
+    const memDir = path.join(root, "docs", "memory")
+    fs.mkdirSync(memDir, { recursive: true })
+    fs.writeFileSync(path.join(memDir, "config.json"), JSON.stringify({ storage: "sqlite" }), "utf8")
+    fs.writeFileSync(path.join(memDir, "RULES.md"), "# rules\n", "utf8")
+
+    const newOut = runCli(root, [
+      "new",
+      "--title",
+      "SQLite 正常入库条目",
+      "--type",
+      "decision",
+      "--tags",
+      "sqlite",
+      "--body",
+      "## 结论\n\n通过 CLI 写入 memory.db。",
+    ])
+    assert.match(newOut.stdout, /docs\/memory\/memory\.db/)
+    const id = JSON.parse(runCli(root, ["search", "正常入库", "--json"]).stdout).items[0].id
+
+    // 1. 与数据库同 ID 的旧 .md 备份（如 migrate 遗留）不应报错
+    fs.writeFileSync(path.join(memDir, `${id}.md`), "# backup\n", "utf8")
+    assert.equal(checkMemory(root, { noGit: true }).errors.length, 0)
+
+    // 2. 绕过 CLI 直接手写的未入库 .md 文件必须被 check 报错拦截
+    const orphanFile = path.join(memDir, "2026-12-08-handwritten-orphan.md")
+    fs.writeFileSync(orphanFile, "# 手写未入库\n\n## 结论\n\n绕过了 CLI。\n", "utf8")
+    const badCheck = checkMemory(root, { noGit: true })
+    assert.ok(badCheck.errors.some((e) => e.includes("未入库的 .md") && e.includes("2026-12-08-handwritten-orphan.md")))
+    const cliCheck = runCli(root, ["check", "--no-git"], { expectFail: true })
+    assert.match(cliCheck.stderr, /未入库的 \.md/)
+
+    // 3. 删除孤立 .md 后恢复通过
+    fs.unlinkSync(orphanFile)
+    assert.equal(checkMemory(root, { noGit: true }).errors.length, 0)
+  })
 })

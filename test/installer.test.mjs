@@ -750,4 +750,46 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     assert.equal(dryUninst.installMode.mode, "local-link")
     assert.ok(dryUninst.notes.some((n) => n.includes("将清理受管 CLI 入口")))
   })
+
+  it("doctorGlobal 与 doctorProject 能检测同版本（v2）提示词块和旁挂规则的内容漂移", () => {
+    const home = makeTempDir("um-drift-home-")
+    const proj = makeTempDir("um-drift-proj-")
+    const env = resolveEnv({ homeDir: home })
+
+    // 1. 全局提示词改为同版本 v2 但内容过旧
+    installGlobal({ env, agentIds: ["claude-code"] })
+    const claudeGlobalPrompt = path.join(home, ".claude", "CLAUDE.md")
+    fs.writeFileSync(
+      claudeGlobalPrompt,
+      "# Keep\n\n<!-- uni-memory:begin v2 -->\n旧版 v2 提示词内容\n<!-- uni-memory:end -->\n",
+      "utf8",
+    )
+    const docGlobalStale = doctorGlobal(env)
+    assert.equal(docGlobalStale.ok, false)
+    assert.ok(docGlobalStale.problems.some((p) => p.includes("内容已过旧")))
+
+    installGlobal({ env, agentIds: ["claude-code"] })
+    assert.equal(doctorGlobal(env).ok, true)
+
+    // 2. 项目级 AGENTS.md 与 Cursor 旁挂规则均为同版本 v2 但内容过旧
+    initProject({ projectRoot: proj, env })
+    installProject({ projectRoot: proj, env, agentIds: ["cursor", "codex"] })
+    fs.writeFileSync(
+      path.join(proj, "AGENTS.md"),
+      "<!-- uni-memory:begin v2 -->\n旧版项目规则\n<!-- uni-memory:end -->\n",
+      "utf8",
+    )
+    fs.writeFileSync(
+      path.join(proj, ".cursor", "rules", "uni-memory.mdc"),
+      "---\ndescription: test\nalwaysApply: true\n---\n\n<!-- uni-memory:file v2 -->\n\n旧版旁挂规则\n",
+      "utf8",
+    )
+    const docProjStale = doctorProject(proj, env)
+    assert.ok(docProjStale.warnings.some((w) => w.includes("AGENTS.md 规则块已过旧")))
+    assert.ok(docProjStale.warnings.some((w) => w.includes("项目旁挂规则内容已过旧")))
+
+    updateProject({ projectRoot: proj, env })
+    const docProjFresh = doctorProject(proj, env)
+    assert.equal(docProjFresh.warnings.some((w) => w.includes("已过旧")), false)
+  })
 })

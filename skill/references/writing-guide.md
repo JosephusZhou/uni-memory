@@ -11,15 +11,15 @@
 3. **有证据**：文件、符号、报错原文、版本号、命令输出，至少能拿出一样。
 4. **有边界**：写清楚什么情况下适用，什么情况下不适用。
 
-一条记忆只回答一个问题。如果写完发现里面有两条互不依赖的结论，拆成两个文件。
+一条记忆只回答一个问题。如果写完发现里面有两条互不依赖的结论，拆成两条独立记忆。
 
 ## 2. 记忆 ID、元数据与双后端存储
 
-`uni-memory` 支持 `markdown`（默认，每条记忆对应 `docs/memory/YYYY-MM-DD-<slug>.md`）与 `sqlite`（单文件 `docs/memory/memory.db`，需 Node.js >= 22.5）两种存储后端。无论项目采用哪种模式，**都优先通过 `uni-memory new --body` / `edit` / `get` 读写**，同一套元数据字段完全一致。
+`uni-memory` 支持 `markdown`（默认，由 CLI 写入 `docs/memory/YYYY-MM-DD-<slug>.md`）与 `sqlite`（单文件 `docs/memory/memory.db`，需 Node.js >= 22.5）两种存储后端。**无论项目采用哪种模式，一律通过 `uni-memory new --body` / `edit` / `get` 读写，严禁直接手写 `docs/memory/*.md`**（SQLite 模式下手写 `.md` 不会入库且会被 `uni-memory check` 拦截）。
 
 `<slug>` 用能看懂主题的词，小写，空格换成 `-`。中文标题也可以直接生成中文 slug。同一天同名会自动加 `-2`、`-3`。
 
-Markdown 模式下的 frontmatter 固定字段（SQLite 模式对应同名的表字段）：
+元数据固定字段（Markdown 模式由 CLI 自动写成 frontmatter；SQLite 模式存在 `memory.db` 同名列，无需手动编写）：
 
 ```yaml
 ---
