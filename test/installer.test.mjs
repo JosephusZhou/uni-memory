@@ -1,7 +1,9 @@
+import { spawnSync } from "node:child_process"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { afterEach, describe, it } from "node:test"
 
 import {
@@ -23,6 +25,7 @@ import {
   updateProject,
 } from "../src/installer.mjs"
 import { initProject, runInitCommand } from "../src/init.mjs"
+import { stripClaudeSettingsHook } from "../src/legacy-hooks.mjs"
 import { supportsSqlite } from "../src/storage-sqlite.mjs"
 import { commandExistsInPath, resolveEnv } from "../src/paths.mjs"
 import {
@@ -791,5 +794,208 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     updateProject({ projectRoot: proj, env })
     const docProjFresh = doctorProject(proj, env)
     assert.equal(docProjFresh.warnings.some((w) => w.includes("已过旧")), false)
+  })
+
+  it("项目级 update 与 install 自动清理旧版 v1 Claude Stop hook（兼容 Windows BOM/反斜杠与 settings.local.json），保护用户 Hook", () => {
+    const home = makeTempDir("um-hook-clean-home-")
+    const proj = makeTempDir("um-hook-clean-proj-")
+    const env = resolveEnv({ homeDir: home })
+    installGlobal({ env, agentIds: ["claude-code"] })
+    initProject({ projectRoot: proj, env })
+
+    // 构造旧版 Claude hook（仅含中文兜底检查文案）、带 UTF-8 BOM + Windows 反斜杠路径的 settings.json、settings.local.json 以及其他 v1 插件
+    fs.mkdirSync(path.join(proj, ".claude", "hooks"), { recursive: true })
+    fs.writeFileSync(
+      path.join(proj, ".claude", "hooks", "uni-memory.mjs"),
+      "\uFEFF#!/usr/bin/env node\nconsole.error('[uni-memory 兜底检查] 本轮修改了项目代码')\n",
+      "utf8",
+    )
+    fs.writeFileSync(
+      path.join(proj, ".claude", "settings.json"),
+      `\uFEFF${JSON.stringify(
+        {
+          hooks: {
+            Stop: [
+              {
+                hooks: [
+                  { type: "command", command: 'node "%CLAUDE_PROJECT_DIR%\\.claude\\hooks\\uni-memory.mjs"' },
+                  { type: "command", command: "node .claude/hooks/my-uni-memory.mjs" },
+                ],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      )}`,
+      "utf8",
+    )
+    fs.writeFileSync(
+      path.join(proj, ".claude", "settings.local.json"),
+      JSON.stringify(
+        {
+          hooks: {
+            Stop: [
+              {
+                hooks: [{ type: "command", command: 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/uni-memory.mjs"' }],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    )
+    fs.mkdirSync(path.join(proj, ".opencode", "plugins"), { recursive: true })
+    fs.writeFileSync(path.join(proj, ".opencode", "plugins", "uni-memory.js"), "\uFEFF// uni-memory: plugin\n", "utf8")
+
+    // initProject 重复执行时应给出旧版 Hook 告警；doctorProject 建议运行 uni-memory update
+    const initWarn = initProject({ projectRoot: proj, env })
+    assert.ok(initWarn.warnings.some((w) => w.includes("Stop hook")))
+    const docBefore = doctorProject(proj, env)
+    assert.ok(docBefore.warnings.some((w) => w.includes("uni-memory update")))
+
+    // dry-run 仅预览不落盘
+    const dryRes = updateProject({ projectRoot: proj, env, dryRun: true })
+    assert.ok(dryRes.ops.some((o) => o.op === "-" && o.target.endsWith("uni-memory.mjs")))
+    assert.equal(fs.existsSync(path.join(proj, ".claude", "hooks", "uni-memory.mjs")), true)
+
+    // 正式运行 updateProject：自动清理旧版插件/Hook，不输出自相矛盾的 init 遗留告警，且保留用户同名后缀 Hook
+    const updRes = updateProject({ projectRoot: proj, env })
+    assert.equal(updRes.warnings.some((w) => w.includes("请运行 `uni-memory update`")), false)
+    assert.equal(fs.existsSync(path.join(proj, ".claude", "hooks", "uni-memory.mjs")), false)
+    assert.equal(fs.existsSync(path.join(proj, ".claude", "settings.local.json")), false)
+    assert.equal(fs.existsSync(path.join(proj, ".opencode", "plugins", "uni-memory.js")), false)
+    const keptSettings = JSON.parse(fs.readFileSync(path.join(proj, ".claude", "settings.json"), "utf8"))
+    assert.equal(keptSettings.hooks.Stop[0].hooks.length, 1)
+    assert.equal(keptSettings.hooks.Stop[0].hooks[0].command, "node .claude/hooks/my-uni-memory.mjs")
+    assert.equal(doctorProject(proj, env).warnings.some((w) => w.includes("旧版 v1 插件/Hook")), false)
+
+    // 再次放入旧版 hook，验证 installProject 也能自动清理
+    fs.mkdirSync(path.join(proj, ".claude", "hooks"), { recursive: true })
+    fs.writeFileSync(path.join(proj, ".claude", "hooks", "uni-memory.mjs"), "// uni-memory: hook\n", "utf8")
+    installProject({ projectRoot: proj, env, agentIds: ["claude-code"] })
+    assert.equal(fs.existsSync(path.join(proj, ".claude", "hooks", "uni-memory.mjs")), false)
+  })
+
+  it("全局 ~/.claude/ 遗留旧版 Hook 可被 doctorGlobal/doctorProject 检出并被 installGlobal(update -g) 精准清理，损坏 JSON 会告警且不覆写", () => {
+    const home = makeTempDir("um-global-hook-home-")
+    const proj = makeTempDir("um-global-hook-proj-")
+    const env = resolveEnv({ homeDir: home })
+
+    // 构造全局遗留的 ~/.claude/hooks/uni-memory.mjs 与含用户 Hook 的 ~/.claude/settings.json
+    fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true })
+    fs.writeFileSync(path.join(home, ".claude", "hooks", "uni-memory.mjs"), "// uni-memory: hook\n", "utf8")
+    fs.writeFileSync(
+      path.join(home, ".claude", "settings.json"),
+      JSON.stringify(
+        {
+          theme: "dark",
+          hooks: {
+            Stop: [
+              {
+                hooks: [
+                  { type: "command", command: "node ~/.claude/hooks/uni-memory.mjs" },
+                  { type: "command", command: "echo keep-global" },
+                ],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    )
+
+    // 未做全局安装时：doctorGlobal 与 doctorProject 均提示 install -g / uninstall -g，而非被拦截的 update -g
+    initProject({ projectRoot: proj, env })
+    const docUninstalled = doctorGlobal(env)
+    assert.ok(docUninstalled.warnings.some((w) => w.includes("全局旧版 uni-memory Hook") && w.includes("install -g")))
+    assert.equal(docUninstalled.warnings.some((w) => w.includes("update -g")), false)
+    const docProjGlobalUninstalled = doctorProject(proj, env)
+    assert.ok(docProjGlobalUninstalled.warnings.some((w) => w.includes("全局旧版 uni-memory Hook") && w.includes("install -g")))
+
+    // 全局安装（installGlobal / update -g 底层）精准摘除旧 Hook 并保留 theme、用户 Hook 与 ~/.claude 目录
+    installGlobal({ env, agentIds: ["claude-code"] })
+    assert.equal(fs.existsSync(path.join(home, ".claude", "hooks", "uni-memory.mjs")), false)
+    assert.equal(fs.existsSync(path.join(home, ".claude")), true)
+    const settingsAfter = JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8"))
+    assert.equal(settingsAfter.theme, "dark")
+    assert.equal(settingsAfter.hooks.Stop[0].hooks.length, 1)
+    assert.equal(settingsAfter.hooks.Stop[0].hooks[0].command, "echo keep-global")
+    assert.equal(doctorGlobal(env).warnings.some((w) => w.includes("全局旧版 uni-memory Hook")), false)
+    assert.equal(doctorProject(proj, env).warnings.some((w) => w.includes("全局旧版 uni-memory Hook")), false)
+
+    // 已做全局安装后如再残留全局 Hook，doctorGlobal 与 doctorProject 均提示 update -g，再执行 installGlobal 清干净
+    fs.mkdirSync(path.join(home, ".claude", "hooks"), { recursive: true })
+    fs.writeFileSync(path.join(home, ".claude", "hooks", "uni-memory.mjs"), "// uni-memory: hook\n", "utf8")
+    assert.ok(doctorGlobal(env).warnings.some((w) => w.includes("全局旧版 uni-memory Hook") && w.includes("update -g")))
+    assert.ok(doctorProject(proj, env).warnings.some((w) => w.includes("全局旧版 uni-memory Hook") && w.includes("update -g")))
+    installGlobal({ env, agentIds: ["claude-code"] })
+    assert.equal(fs.existsSync(path.join(home, ".claude", "hooks", "uni-memory.mjs")), false)
+
+    // 损坏 JSON 包含 uni-memory.mjs 时：initProject、doctorProject 与 updateProject 均输出手动处理告警且不覆盖原文件
+    fs.mkdirSync(path.join(proj, ".claude"), { recursive: true })
+    const brokenJson = '{ "hooks": { "Stop": [ "node .claude/hooks/uni-memory.mjs" ] '
+    fs.writeFileSync(path.join(proj, ".claude", "settings.json"), brokenJson, "utf8")
+
+    const initBroken = initProject({ projectRoot: proj, env })
+    assert.ok(initBroken.warnings.some((w) => w.includes("JSON 解析失败")))
+    assert.equal(initBroken.warnings.some((w) => w.includes("uni-memory update")), false)
+    const docBroken = doctorProject(proj, env)
+    assert.ok(docBroken.warnings.some((w) => w.includes("JSON 解析失败")))
+    const updBroken = updateProject({ projectRoot: proj, env })
+    assert.ok(updBroken.warnings.some((w) => w.includes("JSON 解析失败")))
+    assert.equal(fs.readFileSync(path.join(proj, ".claude", "settings.json"), "utf8"), brokenJson)
+
+    // stripClaudeSettingsHook 边界单测：无关字段不误报、扁平结构可清理、不误伤 uni-memory.mjs.bak 与 custom.uni-memory.mjs
+    const unrelated = stripClaudeSettingsHook(JSON.stringify({ notes: "uni-memory.mjs", hooks: {} }))
+    assert.equal(unrelated.changed, false)
+    assert.equal(unrelated.parseError, false)
+
+    const flat = stripClaudeSettingsHook(
+      JSON.stringify({
+        hooks: {
+          Stop: [
+            { type: "command", command: "node .claude/hooks/UNI-MEMORY.MJS --strict" },
+            { type: "command", command: "node .claude/hooks/uni-memory.mjs.bak" },
+            { type: "command", command: "node .claude/hooks/custom.uni-memory.mjs" },
+          ],
+        },
+      }),
+    )
+    assert.equal(flat.changed, true)
+    assert.equal(flat.isEmpty, false)
+    assert.equal(JSON.parse(flat.content).hooks.Stop.length, 2)
+  })
+
+  it("migrate --to sqlite 检测到旧版 Hook 遗留时在文本模式发出警告且不污染 --json 输出", { skip: !supportsSqlite() }, () => {
+    const binPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "uni-memory.mjs")
+    const home = makeTempDir("um-mig-hook-home-")
+    const proj = makeTempDir("um-mig-hook-proj-")
+    const env = resolveEnv({ homeDir: home })
+
+    initProject({ projectRoot: proj, env, storage: "markdown" })
+    fs.mkdirSync(path.join(proj, ".claude", "hooks"), { recursive: true })
+    fs.writeFileSync(path.join(proj, ".claude", "hooks", "uni-memory.mjs"), "// uni-memory: hook\n", "utf8")
+
+    const textRes = spawnSync(process.execPath, [binPath, "migrate", "--to", "sqlite", "--root", proj], {
+      encoding: "utf8",
+    })
+    assert.equal(textRes.status, 0)
+    assert.match(`${textRes.stdout}\n${textRes.stderr}`, /Stop hook|旧版 v1 插件\/Hook/)
+
+    // 迁回 markdown 的 --json 输出必须保持纯 JSON 且不向 stderr 泄漏提醒
+    const jsonRes = spawnSync(
+      process.execPath,
+      [binPath, "migrate", "--to", "markdown", "--root", proj, "--force", "--json"],
+      { encoding: "utf8" },
+    )
+    assert.equal(jsonRes.status, 0)
+    assert.equal(jsonRes.stderr.trim(), "")
+    const parsed = JSON.parse(jsonRes.stdout)
+    assert.equal(parsed.to, "markdown")
   })
 })

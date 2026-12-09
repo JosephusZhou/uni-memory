@@ -12,6 +12,11 @@ import {
 } from "./agents.mjs"
 import { checkMemory, collectStats, findRoot, loadConfig, memoryDir } from "./memory.mjs"
 import { initProject, resolveGitPreCommitHookPath } from "./init.mjs"
+import {
+  buildLegacyHookCleanupOps,
+  detectLegacyHooks,
+  isLegacyHookArtifactKind,
+} from "./legacy-hooks.mjs"
 import { ASSETS_DIR, SKILL_NAME, SKILL_SRC_DIR, detectInstallMode, readPackageVersion, resolveEnv } from "./paths.mjs"
 import { assertSqliteSupported, supportsSqlite } from "./storage-sqlite.mjs"
 import {
@@ -29,7 +34,6 @@ import { confirmAction, runMultiSelect } from "./tui.mjs"
 const GIT_HOOK_BEGIN = "# uni-memory:hook:begin"
 const GIT_HOOK_END = "# uni-memory:hook:end"
 const LEGACY_GIT_HOOK_MARK = "# uni-memory:hook"
-const LEGACY_PLUGIN_HEAD = "// uni-memory:"
 const CLAUDE_IMPORT = "@AGENTS.md"
 
 // ---------- 通用文件与软链工具 ----------
@@ -401,6 +405,14 @@ export function installGlobal({
     }
   }
 
+  // 5. 自动清理全局遗留的旧版 Claude Code Hook（避免在 v2 / SQLite 模式下触发 Stop hook 误报）
+  const globalLegacyHooks = detectLegacyHooks(env.homeDir, { scope: "global" })
+  if (globalLegacyHooks.length > 0) {
+    const cleanup = buildLegacyHookCleanupOps(globalLegacyHooks, { rootDir: env.homeDir, scope: "global" })
+    ops.push(...cleanup.ops)
+    warnings.push(...cleanup.warnings)
+  }
+
   let applied = 0
   if (!dryRun) {
     for (const item of ops) {
@@ -488,6 +500,16 @@ export function uninstallGlobal({
     })
   }
 
+  // 3.5 全量卸载或显式卸载 claude-code 时，一并清理全局遗留的旧版 Claude Hook
+  if (fullUninstall || targetSet.has("claude-code")) {
+    const globalLegacyHooks = detectLegacyHooks(env.homeDir, { scope: "global" })
+    if (globalLegacyHooks.length > 0) {
+      const cleanup = buildLegacyHookCleanupOps(globalLegacyHooks, { rootDir: env.homeDir, scope: "global" })
+      ops.push(...cleanup.ops)
+      warnings.push(...cleanup.warnings)
+    }
+  }
+
   // 4. 默认保留 CLI 本体，仅显式 --purge-cli 才删
   if (purgeCli) {
     let removedManaged = false
@@ -540,6 +562,24 @@ export function uninstallGlobal({
   }
 
   return { ops, warnings, notes, changedCount: ops.length, applied, dryRun, purgeCli, installMode: installInfo }
+}
+
+function collectGlobalLegacyHookWarnings(env, canonicalExists) {
+  const warnings = []
+  const fixHint = canonicalExists
+    ? "运行 uni-memory update -g 自动清理"
+    : "运行 uni-memory install -g 或 uni-memory uninstall -g --agents claude-code --yes 自动清理"
+  for (const item of detectLegacyHooks(env.homeDir, { scope: "global" })) {
+    const rel = `~/${path.relative(env.homeDir, item.path).replace(/\\/g, "/")}`
+    if (item.parseError) {
+      warnings.push(`发现全局旧版 uni-memory Hook 引用但 JSON 解析失败：${rel}（请手动移除其中的 ${SKILL_NAME}.mjs 条目）`)
+    } else {
+      warnings.push(
+        `发现全局旧版 uni-memory Hook 遗留（可能导致 Claude Code 出现 Stop hook 误报）：${rel}（${fixHint}）`,
+      )
+    }
+  }
+  return warnings
 }
 
 export function doctorGlobal(env, { repoDir, entryScript, platform = process.platform } = {}) {
@@ -607,6 +647,8 @@ export function doctorGlobal(env, { repoDir, entryScript, platform = process.pla
     }
   }
 
+  warnings.push(...collectGlobalLegacyHookWarnings(env, state.canonicalExists))
+
   return {
     ok: problems.length === 0,
     problems,
@@ -620,38 +662,7 @@ export function doctorGlobal(env, { repoDir, entryScript, platform = process.pla
 // ---------- 项目级安装 / 卸载 / 体检（Group 5 完整落地） ----------
 
 function detectLegacyProjectArtifacts(projectRoot) {
-  const findings = []
-  const opencodePlugin = path.join(projectRoot, ".opencode", "plugins", `${SKILL_NAME}.js`)
-  if (fs.existsSync(opencodePlugin)) {
-    const content = readTextIfExists(opencodePlugin) || ""
-    if (content.startsWith(LEGACY_PLUGIN_HEAD)) {
-      findings.push({ kind: "opencode-plugin", path: opencodePlugin })
-    }
-  }
-
-  const claudeHook = path.join(projectRoot, ".claude", "hooks", `${SKILL_NAME}.mjs`)
-  if (fs.existsSync(claudeHook)) {
-    const content = readTextIfExists(claudeHook) || ""
-    if (content.includes(LEGACY_PLUGIN_HEAD)) {
-      findings.push({ kind: "claude-hook", path: claudeHook })
-    }
-  }
-
-  const claudeSettings = path.join(projectRoot, ".claude", "settings.json")
-  if (fs.existsSync(claudeSettings)) {
-    const raw = readTextIfExists(claudeSettings) || ""
-    if (raw.includes(`${SKILL_NAME}.mjs`)) {
-      findings.push({ kind: "claude-settings", path: claudeSettings })
-    }
-  }
-
-  const piExt = path.join(projectRoot, ".pi", "extensions", `${SKILL_NAME}.ts`)
-  if (fs.existsSync(piExt)) {
-    const content = readTextIfExists(piExt) || ""
-    if (content.includes(LEGACY_PLUGIN_HEAD)) {
-      findings.push({ kind: "pi-extension", path: piExt })
-    }
-  }
+  const findings = detectLegacyHooks(projectRoot, { scope: "project" })
 
   const localCanonicalSkill = path.join(projectRoot, ".agents", "skills", SKILL_NAME)
   if (lstatSafe(localCanonicalSkill)) {
@@ -680,44 +691,6 @@ function detectLegacyProjectArtifacts(projectRoot) {
   }
 
   return findings
-}
-
-function stripClaudeSettingsHook(raw) {
-  let parsed
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return { changed: false, content: raw }
-  }
-  if (!parsed || typeof parsed !== "object" || !parsed.hooks || typeof parsed.hooks !== "object") {
-    return { changed: false, content: raw }
-  }
-
-  let changed = false
-  for (const eventName of Object.keys(parsed.hooks)) {
-    const list = parsed.hooks[eventName]
-    if (!Array.isArray(list)) continue
-    const nextList = []
-    for (const rule of list) {
-      if (rule && Array.isArray(rule.hooks)) {
-        const kept = rule.hooks.filter(
-          (h) => !(h && typeof h.command === "string" && h.command.includes(`${SKILL_NAME}.mjs`)),
-        )
-        if (kept.length !== rule.hooks.length) changed = true
-        if (kept.length > 0) nextList.push({ ...rule, hooks: kept })
-      } else {
-        nextList.push(rule)
-      }
-    }
-    if (nextList.length > 0) parsed.hooks[eventName] = nextList
-    else delete parsed.hooks[eventName]
-  }
-  if (Object.keys(parsed.hooks).length === 0) delete parsed.hooks
-  return {
-    changed,
-    content: `${JSON.stringify(parsed, null, 2)}\n`,
-    isEmpty: Object.keys(parsed).length === 0,
-  }
 }
 
 function removeGitPreCommitHook(hookPath) {
@@ -898,6 +871,14 @@ export function installProject({
     }
   }
 
+  // 4. 自动清理旧版 v1 废弃的插件/Hook（避免与 v2 规则及 SQLite 后端冲突导致 Claude Stop hook 误报）
+  const legacyHooks = detectLegacyHooks(root, { scope: "project" })
+  if (legacyHooks.length > 0) {
+    const cleanup = buildLegacyHookCleanupOps(legacyHooks, { rootDir: root, scope: "project" })
+    ops.push(...cleanup.ops)
+    warnings.push(...cleanup.warnings)
+  }
+
   let applied = 0
   if (!dryRun) {
     for (const item of ops) {
@@ -934,7 +915,7 @@ export function updateProject({
 
   // 1. 若项目已初始化 docs/memory/，刷新托管 RULES.md 并重建索引
   if (fs.existsSync(memoryDir(root))) {
-    const initRes = initProject({ projectRoot: root, env: resolvedEnv, dryRun })
+    const initRes = initProject({ projectRoot: root, env: resolvedEnv, dryRun, warnLegacyHooks: false })
     initOps.push(...initRes.ops)
     initApplied = initRes.applied
     warnings.push(...initRes.warnings)
@@ -1002,6 +983,14 @@ export function updateProject({
         if (needSync) syncSkillDir(localCanonical, srcFiles)
       },
     })
+  }
+
+  // 5. 自动清理旧版 v1 废弃的插件/Hook（如 .claude/hooks/uni-memory.mjs 及 .claude/settings*.json 条目）
+  const legacyHooks = detectLegacyHooks(root, { scope: "project" })
+  if (legacyHooks.length > 0) {
+    const cleanup = buildLegacyHookCleanupOps(legacyHooks, { rootDir: root, scope: "project" })
+    extraOps.push(...cleanup.ops)
+    warnings.push(...cleanup.warnings)
   }
 
   let extraApplied = 0
@@ -1101,31 +1090,16 @@ export function uninstallProject({
     otherSkillsRemain = others.length > 0
   }
 
+  const legacyHookFindings = legacy.filter((item) => isLegacyHookArtifactKind(item.kind))
+  if (legacyHookFindings.length > 0) {
+    const cleanup = buildLegacyHookCleanupOps(legacyHookFindings, { rootDir: root, scope: "project" })
+    ops.push(...cleanup.ops)
+    warnings.push(...cleanup.warnings)
+  }
+
   for (const item of legacy) {
-    if (item.kind === "opencode-plugin" || item.kind === "claude-hook" || item.kind === "pi-extension") {
-      ops.push({
-        op: "-",
-        target: item.path,
-        label: `删除旧版 v1 插件/Hook（${path.relative(root, item.path)}）`,
-        apply: () => {
-          fs.unlinkSync(item.path)
-          removeEmptyParentIfSafe(path.dirname(item.path), root)
-        },
-      })
-    } else if (item.kind === "claude-settings") {
-      const raw = readTextIfExists(item.path) || ""
-      const res = stripClaudeSettingsHook(raw)
-      if (res.changed) {
-        ops.push({
-          op: "-",
-          target: item.path,
-          label: "从 .claude/settings.json 移除旧版 uni-memory Hook 条目",
-          apply: () => {
-            if (res.isEmpty) fs.unlinkSync(item.path)
-            else fs.writeFileSync(item.path, res.content, "utf8")
-          },
-        })
-      }
+    if (isLegacyHookArtifactKind(item.kind)) {
+      continue
     } else if (item.kind === "agent-project-skill") {
       const st = lstatSafe(item.path)
       if (!st) continue
@@ -1237,12 +1211,19 @@ export function doctorProject(projectRoot, env, options = {}) {
   // 检测旧版 v1 冲突（插件/Hook 或全局已安装时项目内仍残留旧版技能）
   for (const item of legacy) {
     const rel = path.relative(root, item.path)
-    if (item.kind === "opencode-plugin" || item.kind === "claude-hook" || item.kind === "claude-settings" || item.kind === "pi-extension") {
-      warnings.push(`发现旧版 v1 插件/Hook 遗留：${rel}（建议运行 uni-memory uninstall --yes 清理）`)
+    if (isLegacyHookArtifactKind(item.kind)) {
+      if (item.parseError) {
+        warnings.push(`发现旧版 v1 插件/Hook 遗留但 JSON 解析失败：${rel}（请手动移除其中的 ${SKILL_NAME}.mjs 条目）`)
+      } else {
+        warnings.push(
+          `发现旧版 v1 插件/Hook 遗留（可能导致 Claude Code 出现 Stop hook 误报）：${rel}（运行 uni-memory update 自动清理）`,
+        )
+      }
     } else if ((item.kind === "project-skill" || item.kind === "agent-project-skill") && globalState.canonicalExists) {
       warnings.push(`项目内存在本地 Skill（${rel}），与全局 Skill 重复（建议运行 uni-memory uninstall --yes 清理旧版项目技能）`)
     }
   }
+  warnings.push(...collectGlobalLegacyHookWarnings(env, globalState.canonicalExists))
 
   // 检查已有项目 AGENTS.md 规则块与旁挂规则版本/内容
   const projectPromptBody = loadProjectPromptBody()

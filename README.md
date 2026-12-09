@@ -324,12 +324,13 @@ bash /path/to/uni-memory/install.sh
 # Windows PowerShell: powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --add-to-path
 uni-memory install -g
 
-# 2. 进入老项目清理旧版 v1 插件、Hook、项目级旧技能和旧规则（docs/memory/ 完好保留）
+# 2. 进入老项目：
+#    - 若只想无损清理旧版插件/Hook 并刷新规则，直接运行 uni-memory update 即可；
+#    - 若需同时清理项目内旧版 .agents/skills/uni-memory 等全部 v1 产物，运行 uni-memory uninstall --yes（docs/memory/ 完好保留）
 cd /path/to/old-project
-uni-memory uninstall --yes
+uni-memory update
 
-# 3. 刷新 docs/memory/RULES.md 并体检（如需项目级规则再运行 uni-memory install）
-uni-memory init
+# 3. 体检确认无旧版冲突与配置问题
 uni-memory doctor
 ```
 
@@ -378,6 +379,13 @@ uni-memory uninstall -g --purge-cli
 <summary><strong>4. 为什么我用 <code>uni-memory migrate --to sqlite</code> 后旧的 <code>.md</code> 文件还在？</strong></summary>
 
 为了确保迁移绝对安全，`migrate` 默认保留旧后端文件作为备份；你可以先通过 `uni-memory search` / `get` / `doctor` 验证新后端无误，再运行 `uni-memory clean --dry-run` 预览并用 `uni-memory clean` 安全清除旧备份。
+
+</details>
+
+<details>
+<summary><strong>5. Claude Code 结束时报错 <code>Stop hook reported a problem</code>（提示 <code>[uni-memory 兜底检查]</code>）怎么办？</strong></summary>
+
+这是因为项目目录（`.claude/hooks/uni-memory.mjs`、`.claude/settings.json` / `.claude/settings.local.json`）或用户目录（`~/.claude/`）仍残留了旧版 v1 的 Stop Hook。v2 及 SQLite 后端已废弃该 Hook，在目标项目运行 `uni-memory update`（如全局有残留再运行 `uni-memory update -g`）即可自动清理且不破坏你的其他 Claude Hook 配置。
 
 </details>
 

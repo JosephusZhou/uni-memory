@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { detectLegacyHooks, formatProjectLegacyHookWarnings } from "./legacy-hooks.mjs"
 import {
   assertSqliteSupported,
   initSqliteDb,
@@ -3258,6 +3259,10 @@ function cmdMigrate(root, args) {
     if (!args.clean) {
       console.log(`ℹ 原有 memory.db 已保留作为备份；验证无误后可运行 uni-memory clean 清理。`)
     }
+  }
+
+  for (const msg of formatProjectLegacyHookWarnings(detectLegacyHooks(root, { scope: "project" }), root)) {
+    warn(msg)
   }
 }
 

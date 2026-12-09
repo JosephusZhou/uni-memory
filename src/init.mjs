@@ -11,6 +11,7 @@ import {
   STORAGE_MODES,
   updateProjectConfig,
 } from "./memory.mjs"
+import { detectLegacyHooks, formatProjectLegacyHookWarnings } from "./legacy-hooks.mjs"
 import { ASSETS_DIR, readPackageVersion, resolveEnv } from "./paths.mjs"
 import { assertSqliteSupported, initSqliteDb, sqliteDbPath, supportsSqlite } from "./storage-sqlite.mjs"
 import { runSingleSelect } from "./tui.mjs"
@@ -124,6 +125,7 @@ export function initProject({
   installGitHook = false,
   dryRun = false,
   nodeVersion = process.versions.node,
+  warnLegacyHooks = true,
 } = {}) {
   const root = path.resolve(projectRoot || process.cwd())
   const resolvedEnv = env || resolveEnv()
@@ -269,6 +271,10 @@ export function initProject({
   const globalSkillInstalled = fs.existsSync(path.join(resolvedEnv.canonicalGlobalSkillDir, "SKILL.md"))
   if (!globalSkillInstalled) {
     notes.push("未检测到全局安装（~/.agents/skills/uni-memory），建议先运行 `uni-memory install -g`（或在当前项目运行 `uni-memory install`）")
+  }
+
+  if (warnLegacyHooks) {
+    warnings.push(...formatProjectLegacyHookWarnings(detectLegacyHooks(root, { scope: "project" }), root))
   }
 
   const changedCount = ops.filter((o) => o.op === "+" || o.op === "~").length
