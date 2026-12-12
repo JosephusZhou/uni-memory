@@ -1,10 +1,9 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, it } from "node:test"
-import { fileURLToPath } from "node:url"
 
 import {
   assertSqliteSupported,
@@ -18,6 +17,7 @@ import {
   sqliteUpsertEntry,
   sqliteUpsertMany,
   supportsSqlite,
+  withSqliteDatabase,
 } from "../src/storage-sqlite.mjs"
 
 const MODULE_URL = new URL("../src/storage-sqlite.mjs", import.meta.url).href
@@ -168,5 +168,68 @@ describe("SQLite 存储层基础能力与 Node 版本门控", () => {
     assert.equal(parsed.status, 0)
     assert.equal(parsed.stdout, "1")
     assert.equal(stderr.includes("ExperimentalWarning"), false, `Unexpected stderr: ${stderr}`)
+  })
+
+  it("project 作用域保持 DELETE 日志模式，global 作用域启用 WAL 与 busy_timeout=5000 并支持多进程并发读写", async () => {
+    const projectRoot = makeProject()
+    const globalStoreDir = path.join(makeProject(), "projects", "test-uuid")
+
+    const projectPragma = withSqliteDatabase(projectRoot, (db) => ({
+      journalMode: db.prepare("PRAGMA journal_mode").get().journal_mode,
+      busyTimeout: db.prepare("PRAGMA busy_timeout").get().timeout,
+    }))
+    assert.equal(String(projectPragma.journalMode).toLowerCase(), "delete")
+    assert.equal(Number(projectPragma.busyTimeout), 3000)
+
+    const globalTarget = { storeDir: globalStoreDir, scope: "global" }
+    const globalPragma = withSqliteDatabase(globalTarget, (db) => ({
+      journalMode: db.prepare("PRAGMA journal_mode").get().journal_mode,
+      busyTimeout: db.prepare("PRAGMA busy_timeout").get().timeout,
+    }))
+    assert.equal(String(globalPragma.journalMode).toLowerCase(), "wal")
+    assert.equal(Number(globalPragma.busyTimeout), 5000)
+
+    // 模拟 4 个工作树子进程并发向同一个全局 memory.db 读写
+    const workerCount = 4
+    const perWorker = 8
+    const workers = Array.from({ length: workerCount }, (_, idx) => {
+      const script = `
+        import { sqliteUpsertEntry, sqliteListEntries } from ${JSON.stringify(MODULE_URL)};
+        const target = ${JSON.stringify(globalTarget)};
+        for (let i = 0; i < ${perWorker}; i += 1) {
+          sqliteUpsertEntry(target, {
+            id: "2026-12-11-w${idx}-item-" + i,
+            title: "工作树 ${idx} 并发写入 " + i,
+            type: "decision",
+            status: "active",
+            scope: "worktree-${idx}",
+            tags: ["concurrent", "w${idx}"],
+            sources: ["src/w${idx}.mjs"],
+            created: "2026-12-11",
+            updated: "2026-12-11",
+            confidence: "high",
+            body: "# 并发测试\\n\\n正文 " + i,
+          });
+          sqliteListEntries(target);
+        }
+      `
+      return new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        let err = ""
+        child.stderr.on("data", (chunk) => {
+          err += chunk.toString()
+        })
+        child.on("close", (code) => {
+          if (code === 0) resolve()
+          else reject(new Error(`worker ${idx} exited with ${code}: ${err}`))
+        })
+      })
+    })
+
+    await Promise.all(workers)
+    const all = sqliteListEntries(globalTarget)
+    assert.equal(all.length, workerCount * perWorker)
   })
 })

@@ -106,41 +106,52 @@ describe("Group 3: agents 注册表与 prompt-block 标记块", () => {
     ])
   })
 
-  it("upsertManagedBlock / removeManagedBlock 幂等、兼容 v1 升级到 v2、保留块外用户内容", () => {
-    const bodyV2 = "## Uni Memory\n\n仅在存在 docs/memory/ 时启用。"
+  it("upsertManagedBlock / removeManagedBlock 幂等、兼容 v1/v2 升级到 v3、保留块外用户内容", () => {
+    const bodyV3 = "## Uni Memory\n\n支持 docs/memory/ 与 uni-memory status --check。"
 
     // 1. 首次写入空文件
-    const first = upsertManagedBlock("", bodyV2)
+    const first = upsertManagedBlock("", bodyV3)
     assert.equal(first.changed, true)
     assert.equal(hasManagedBlock(first.content), true)
-    assert.equal(getManagedBlockVersion(first.content), 2)
+    assert.equal(getManagedBlockVersion(first.content), 3)
 
     // 2. 二次幂等
-    const second = upsertManagedBlock(first.content, bodyV2)
+    const second = upsertManagedBlock(first.content, bodyV3)
     assert.equal(second.changed, false)
     assert.equal(second.content, first.content)
 
-    // 3. 保留块前后用户内容并把 v1 原地升级为 v2
-    const legacy = [
-      "# My Rules",
-      "",
-      "<!-- uni-memory:begin v1 -->",
-      "旧版内容",
-      "<!-- uni-memory:end -->",
-      "",
-      "## Other Notes",
-      "keep me intact",
-      "",
-    ].join("\n")
-    assert.equal(getManagedBlockVersion(legacy), 1)
-    const upgraded = upsertManagedBlock(legacy, bodyV2)
-    assert.equal(upgraded.changed, true)
-    assert.equal(getManagedBlockVersion(upgraded.content), 2)
-    assert.match(upgraded.content, /^# My Rules\n\n<!-- uni-memory:begin v2 -->/)
-    assert.match(upgraded.content, /## Other Notes\nkeep me intact\n$/)
+    // 3. 保留块前后用户内容并把 v1 与 v2 原地升级为 v3
+    for (const oldVer of [1, 2]) {
+      const legacy = [
+        "# My Rules",
+        "",
+        `<!-- uni-memory:begin v${oldVer} -->`,
+        `旧版 v${oldVer} 内容`,
+        "<!-- uni-memory:end -->",
+        "",
+        "## Other Notes",
+        "keep me intact",
+        "",
+      ].join("\n")
+      assert.equal(getManagedBlockVersion(legacy), oldVer)
+      const upgraded = upsertManagedBlock(legacy, bodyV3)
+      assert.equal(upgraded.changed, true)
+      assert.equal(getManagedBlockVersion(upgraded.content), 3)
+      assert.match(upgraded.content, /^# My Rules\n\n<!-- uni-memory:begin v3 -->/)
+      assert.match(upgraded.content, /## Other Notes\nkeep me intact\n$/)
+
+      // 升级后再次 upsert 完全幂等
+      const idempotent = upsertManagedBlock(upgraded.content, bodyV3)
+      assert.equal(idempotent.changed, false)
+      assert.equal(idempotent.content, upgraded.content)
+    }
 
     // 4. 卸载仅删除标记块，外围内容完好无损
-    const removed = removeManagedBlock(upgraded.content)
+    const upgradedForRemove = upsertManagedBlock(
+      "# My Rules\n\n<!-- uni-memory:begin v2 -->\nold\n<!-- uni-memory:end -->\n\n## Other Notes\nkeep me intact\n",
+      bodyV3,
+    )
+    const removed = removeManagedBlock(upgradedForRemove.content)
     assert.equal(removed.changed, true)
     assert.equal(removed.isEmpty, false)
     assert.equal(hasManagedBlock(removed.content), false)
@@ -153,8 +164,8 @@ describe("Group 3: agents 注册表与 prompt-block 标记块", () => {
     assert.equal(removedOnly.content, "")
 
     // 6. 损坏的不完整标记拒绝修改
-    assert.throws(() => upsertManagedBlock("<!-- uni-memory:begin v2 -->\nbroken", bodyV2), /不完整/)
-    assert.throws(() => removeManagedBlock("<!-- uni-memory:begin v2 -->\nbroken"), /不完整/)
+    assert.throws(() => upsertManagedBlock("<!-- uni-memory:begin v3 -->\nbroken", bodyV3), /不完整/)
+    assert.throws(() => removeManagedBlock("<!-- uni-memory:begin v3 -->\nbroken"), /不完整/)
 
     // 7. 替换正文包含 $$ / $& / $1 时按字面写入，不被正则替换语法破坏
     const dollarBody = "示例：PID=$$ 引用=$& 参数=$1"
@@ -223,7 +234,8 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     // 全局提示词包含门控且保留用户原有正文
     const claudeMd = fs.readFileSync(path.join(home, ".claude", "CLAUDE.md"), "utf8")
     assert.match(claudeMd, /^# User Global Rules/)
-    assert.match(claudeMd, /<!-- uni-memory:begin v2 -->/)
+    assert.match(claudeMd, /<!-- uni-memory:begin v3 -->/)
+    assert.match(claudeMd, /uni-memory status --check/)
     assert.match(claudeMd, /docs\/memory\//)
 
     // Cursor 无全局纯文本规则文件，给出提示
@@ -754,17 +766,32 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     assert.ok(dryUninst.notes.some((n) => n.includes("将清理受管 CLI 入口")))
   })
 
-  it("doctorGlobal 与 doctorProject 能检测同版本（v2）提示词块和旁挂规则的内容漂移", () => {
+  it("doctorGlobal 与 doctorProject 能检测同版本（v3）提示词块和旁挂规则的内容漂移，以及 v2 -> v3 原地升级", () => {
     const home = makeTempDir("um-drift-home-")
     const proj = makeTempDir("um-drift-proj-")
     const env = resolveEnv({ homeDir: home })
 
-    // 1. 全局提示词改为同版本 v2 但内容过旧
+    // 0. 旧版 v2 提示词块被 doctorGlobal 检出，并被 installGlobal 原地升级为 v3 且保留用户内容
     installGlobal({ env, agentIds: ["claude-code"] })
     const claudeGlobalPrompt = path.join(home, ".claude", "CLAUDE.md")
     fs.writeFileSync(
       claudeGlobalPrompt,
       "# Keep\n\n<!-- uni-memory:begin v2 -->\n旧版 v2 提示词内容\n<!-- uni-memory:end -->\n",
+      "utf8",
+    )
+    const docV2 = doctorGlobal(env)
+    assert.equal(docV2.ok, false)
+    assert.ok(docV2.problems.some((p) => p.includes("v2")))
+    installGlobal({ env, agentIds: ["claude-code"] })
+    const upgradedClaude = fs.readFileSync(claudeGlobalPrompt, "utf8")
+    assert.match(upgradedClaude, /^# Keep\n\n<!-- uni-memory:begin v3 -->/)
+    assert.match(upgradedClaude, /uni-memory status --check/)
+    assert.equal(doctorGlobal(env).ok, true)
+
+    // 1. 全局提示词改为同版本 v3 但内容过旧
+    fs.writeFileSync(
+      claudeGlobalPrompt,
+      "# Keep\n\n<!-- uni-memory:begin v3 -->\n旧版 v3 提示词内容\n<!-- uni-memory:end -->\n",
       "utf8",
     )
     const docGlobalStale = doctorGlobal(env)
@@ -774,17 +801,17 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     installGlobal({ env, agentIds: ["claude-code"] })
     assert.equal(doctorGlobal(env).ok, true)
 
-    // 2. 项目级 AGENTS.md 与 Cursor 旁挂规则均为同版本 v2 但内容过旧
+    // 2. 项目级 AGENTS.md 与 Cursor 旁挂规则均为同版本 v3 但内容过旧
     initProject({ projectRoot: proj, env })
     installProject({ projectRoot: proj, env, agentIds: ["cursor", "codex"] })
     fs.writeFileSync(
       path.join(proj, "AGENTS.md"),
-      "<!-- uni-memory:begin v2 -->\n旧版项目规则\n<!-- uni-memory:end -->\n",
+      "<!-- uni-memory:begin v3 -->\n旧版项目规则\n<!-- uni-memory:end -->\n",
       "utf8",
     )
     fs.writeFileSync(
       path.join(proj, ".cursor", "rules", "uni-memory.mdc"),
-      "---\ndescription: test\nalwaysApply: true\n---\n\n<!-- uni-memory:file v2 -->\n\n旧版旁挂规则\n",
+      "---\ndescription: test\nalwaysApply: true\n---\n\n<!-- uni-memory:file v3 -->\n\n旧版旁挂规则\n",
       "utf8",
     )
     const docProjStale = doctorProject(proj, env)
@@ -997,5 +1024,79 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     assert.equal(jsonRes.stderr.trim(), "")
     const parsed = JSON.parse(jsonRes.stdout)
     assert.equal(parsed.to, "markdown")
+  })
+
+  it("全局存储适配：update 不创建 docs/memory、uninstall -g --purge-cli 保护 ~/.uni-memory、doctor 与 doctor -g 体检作用域与注册表一致性", () => {
+    const home = makeTempDir("um-gstore-inst-home-")
+    const proj = makeTempDir("um-gstore-inst-proj-")
+    const env = resolveEnv({ homeDir: home })
+
+    // 准备全局安装与一个受管 CLI 目录
+    fs.mkdirSync(env.cliHome, { recursive: true })
+    fs.mkdirSync(env.binDir, { recursive: true })
+    fs.writeFileSync(env.cliBinPath, "#!/usr/bin/env sh\n", "utf8")
+    installGlobal({ env, agentIds: ["claude-code"] })
+
+    // 1. 初始化为全局 SQLite（或 Markdown）模式
+    const storageMode = supportsSqlite() ? "sqlite" : "markdown"
+    const initRes = initProject({ projectRoot: proj, env, scope: "global", storage: storageMode, name: "GlobalDemo" })
+    assert.equal(initRes.scope, "global")
+    assert.equal(fs.existsSync(path.join(proj, "docs", "memory")), false)
+
+    // 2. 项目级 update（含已有 AGENTS.md 旧规则块）：刷新 AGENTS.md 但绝不创建 docs/memory/
+    fs.writeFileSync(
+      path.join(proj, "AGENTS.md"),
+      "<!-- uni-memory:begin v2 -->\nold\n<!-- uni-memory:end -->\n",
+      "utf8",
+    )
+    const updRes = updateProject({ projectRoot: proj, env })
+    assert.equal(fs.existsSync(path.join(proj, "docs", "memory")), false)
+    assert.match(fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8"), /<!-- uni-memory:begin v3 -->/)
+    assert.ok(updRes.notes.some((n) => n.includes("uni-memory update -g")))
+
+    // 3. doctorProject 报告 global 作用域、UUID 与后端
+    const docGlobalMode = doctorProject(proj, env)
+    assert.equal(docGlobalMode.ok, true)
+    assert.equal(docGlobalMode.scope, "global")
+    assert.equal(docGlobalMode.uuid, initRes.uuid)
+    assert.equal(docGlobalMode.storage, storageMode)
+    assert.ok(docGlobalMode.notes.some((n) => n.includes("生效作用域：global")))
+    assert.ok(docGlobalMode.notes.some((n) => n.includes(initRes.uuid)))
+
+    // 低版本 Node 运行于全局 SQLite 项目时 doctorProject 报错
+    if (storageMode === "sqlite") {
+      const docLowNode = doctorProject(proj, env, { nodeVersion: "20.19.0" })
+      assert.equal(docLowNode.ok, false)
+      assert.ok(docLowNode.problems.some((p) => p.includes("22.5")))
+    }
+
+    // 4. 双存储冲突：再创建项目级 docs/memory/ 后，doctorProject 报告 project 生效并发出双存储冲突警告
+    initProject({ projectRoot: proj, env, scope: "project", storage: "markdown" })
+    const docConflict = doctorProject(proj, env)
+    assert.equal(docConflict.scope, "project")
+    assert.equal(docConflict.shadowedGlobal?.uuid, initRes.uuid)
+    assert.ok(docConflict.warnings.some((w) => w.includes("双存储冲突") && w.includes(initRes.uuid)))
+
+    // 5. doctorGlobal 体检全局存储数量及 registry.json 与 meta.json 一致性
+    const docGHealthy = doctorGlobal(env)
+    assert.equal(docGHealthy.ok, true)
+    assert.equal(docGHealthy.globalStoreHealth.projectCount, 1)
+    assert.ok(docGHealthy.notes.some((n) => n.includes("共 1 个项目")))
+
+    // 破坏 registry.json 添加一个幽灵项目 UUID，doctorGlobal 必须报错
+    const regPath = path.join(env.globalStoreDir, "registry.json")
+    const reg = JSON.parse(fs.readFileSync(regPath, "utf8"))
+    reg.projects["99999999-0000-4000-8000-000000000000"] = { uuid: "99999999-0000-4000-8000-000000000000" }
+    fs.writeFileSync(regPath, JSON.stringify(reg, null, 2), "utf8")
+    const docGCorrupt = doctorGlobal(env)
+    assert.equal(docGCorrupt.ok, false)
+    assert.ok(docGCorrupt.problems.some((p) => p.includes("不存在的项目目录")))
+
+    // 6. uninstall -g --purge-cli 必须明确保护 ~/.uni-memory/ 数据不删除并输出保留提示
+    const uninstRes = uninstallGlobal({ env, purgeCli: true })
+    assert.equal(fs.existsSync(env.globalStoreDir), true)
+    assert.equal(fs.existsSync(initRes.storeDir), true)
+    assert.equal(fs.existsSync(env.cliHome), false)
+    assert.ok(uninstRes.notes.some((n) => n.includes(env.globalStoreDir) && n.includes("未删除")))
   })
 })

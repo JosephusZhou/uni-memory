@@ -6,6 +6,7 @@ import path from "node:path"
 import { afterEach, describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
 
+import { createGlobalProject } from "../src/global-store.mjs"
 import { detectInstallMode, resolveEnv } from "../src/paths.mjs"
 import { supportsSqlite } from "../src/storage-sqlite.mjs"
 import { upgradeCli } from "../src/upgrade.mjs"
@@ -28,7 +29,9 @@ function runBin(args, { cwd = REPO_ROOT, homeDir, expectFail = false } = {}) {
     ...(homeDir
       ? {
           HOME: homeDir,
+          USERPROFILE: homeDir,
           UNI_MEMORY_TEST_HOME: homeDir,
+          UNI_MEMORY_STORE_DIR: "",
           UNI_MEMORY_HOME: path.join(homeDir, ".local", "share", "uni-memory"),
           UNI_MEMORY_BIN_DIR: path.join(homeDir, ".local", "bin"),
         }
@@ -494,5 +497,99 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
     assert.equal(npmLinkRes.mode, "npm-link")
     assert.equal(npmLinkRes.pulled, false)
     assert.ok(npmLinkRes.messages.some((m) => m.includes("npm uninstall -g uni-memory")))
+  })
+
+  it("status / projects / bind / unbind 端到端闭环（含快速探针、模糊前缀、防串台与解绑不删数据）", () => {
+    const tmp = makeTempDir("um-cli-global-")
+    const homeDir = path.join(tmp, "home")
+    const env = resolveEnv({ homeDir })
+
+    // 1. 未初始化目录：status 退出 0 且提示未初始化；status --check 非零退出；不建目录
+    const repoA = path.join(tmp, "repo-a")
+    fs.mkdirSync(repoA, { recursive: true })
+    const plainStatus = runBin(["status"], { cwd: repoA, homeDir })
+    assert.match(plainStatus.stdout, /未初始化/)
+    const checkFail = runBin(["status", "--check"], { cwd: repoA, homeDir, expectFail: true })
+    assert.match(checkFail.stdout, /uninitialized/)
+    assert.equal(fs.existsSync(path.join(repoA, "docs", "memory")), false)
+
+    // 2. 创建两个同前缀全局项目用于验证模糊前缀与唯一前缀匹配
+    const p1 = createGlobalProject({ uuid: "aaab1111-0000-4000-8000-000000000001", name: "alpha-app" }, env)
+    const p2 = createGlobalProject({ uuid: "aaab2222-0000-4000-8000-000000000002", name: "beta-app" }, env)
+
+    // projects --json 展示两个项目
+    const projJson = JSON.parse(runBin(["projects", "--json"], { cwd: repoA, homeDir }).stdout)
+    assert.equal(projJson.total, 2)
+    assert.ok(projJson.projects.some((p) => p.uuid === p1.uuid && p.name === "alpha-app"))
+    assert.ok(projJson.projects.some((p) => p.uuid === p2.uuid && p.name === "beta-app"))
+    const projText = runBin(["projects"], { cwd: repoA, homeDir }).stdout
+    assert.match(projText, /alpha-app/)
+    assert.match(projText, /beta-app/)
+
+    // 3. bind 模糊前缀报错并列出候选
+    const ambig = runBin(["bind", "aaab"], { cwd: repoA, homeDir, expectFail: true })
+    assert.match(ambig.stderr, /多个全局项目/)
+    assert.match(ambig.stderr, /aaab1111/)
+    assert.match(ambig.stderr, /aaab2222/)
+
+    // 4. bind 唯一前缀成功，随后 status --check 返回 0 且写入记忆落在 p1 目录
+    const bind1 = runBin(["bind", "aaab1111"], { cwd: repoA, homeDir })
+    assert.match(bind1.stdout, /aaab1111/)
+    const checkOk = runBin(["status", "--check"], { cwd: repoA, homeDir })
+    assert.match(checkOk.stdout, /global:markdown:aaab1111/)
+    runBin(
+      ["new", "--title", "全局绑定后写入测试", "--type", "decision", "--tags", "bind", "--body", "## 结论\n\n绑定生效。"],
+      { cwd: repoA, homeDir },
+    )
+    const projAfterWrite = JSON.parse(runBin(["projects", "--json"], { cwd: repoA, homeDir }).stdout)
+    assert.equal(projAfterWrite.projects.find((p) => p.uuid === p1.uuid).activeCount, 1)
+
+    // 5. rename 修改当前全局项目名、幂等修改、以及 --uuid 前缀跨目录修改与模糊前缀拦截
+    const renamed = runBin(["rename", "Alpha Renamed"], { cwd: repoA, homeDir })
+    assert.match(renamed.stdout, /alpha-app -> Alpha Renamed/)
+    assert.equal(JSON.parse(runBin(["status", "--json"], { cwd: repoA, homeDir }).stdout).name, "Alpha Renamed")
+    const renamedSame = runBin(["rename", "Alpha Renamed"], { cwd: repoA, homeDir })
+    assert.match(renamedSame.stdout, /未变化/)
+
+    const renamedByUuid = runBin(["rename", "Beta Renamed", "--uuid", "aaab2222"], { cwd: tmp, homeDir })
+    assert.match(renamedByUuid.stdout, /beta-app -> Beta Renamed/)
+    const projAfterRename = JSON.parse(runBin(["projects", "--json"], { cwd: tmp, homeDir }).stdout)
+    assert.equal(projAfterRename.projects.find((p) => p.uuid === p1.uuid).name, "Alpha Renamed")
+    assert.equal(projAfterRename.projects.find((p) => p.uuid === p2.uuid).name, "Beta Renamed")
+
+    const renameAmbig = runBin(["rename", "BadName", "--uuid", "aaab"], { cwd: tmp, homeDir, expectFail: true })
+    assert.match(renameAmbig.stderr, /多个全局项目/)
+    runBin(["rename"], { cwd: repoA, homeDir, expectFail: true })
+    runBin(["rename", "NoBind"], { cwd: tmp, homeDir, expectFail: true })
+
+    // 6. 防串台：已绑定 p1 时不带 --force 拒绝改绑 p2；带 --force 允许改绑
+    const conflict = runBin(["bind", "aaab2222"], { cwd: repoA, homeDir, expectFail: true })
+    assert.match(conflict.stderr, /已绑定到全局项目/)
+    const forced = runBin(["bind", "aaab2222", "--force"], { cwd: repoA, homeDir })
+    assert.match(forced.stdout, /已同时解除原绑定/)
+    const statusP2 = JSON.parse(runBin(["status", "--json"], { cwd: repoA, homeDir }).stdout)
+    assert.equal(statusP2.uuid, p2.uuid)
+
+    // 7. docs/memory/ 存在时项目级优先，status 报告 shadowedGlobal 警告，且不带 --force 拒绝 bind，rename 拒绝修改项目级目录
+    fs.mkdirSync(path.join(repoA, "docs", "memory"), { recursive: true })
+    const dualStatus = JSON.parse(runBin(["status", "--json"], { cwd: repoA, homeDir }).stdout)
+    assert.equal(dualStatus.scope, "project")
+    assert.equal(dualStatus.shadowedGlobal?.uuid, p2.uuid)
+    const blockByProject = runBin(["bind", "aaab1111"], { cwd: repoA, homeDir, expectFail: true })
+    assert.match(blockByProject.stderr, /docs\/memory\//)
+    const renameProjectErr = runBin(["rename", "ShouldFail"], { cwd: repoA, homeDir, expectFail: true })
+    assert.match(renameProjectErr.stderr, /仅全局记忆项目支持修改项目名/)
+
+    // 7. 移除 docs/memory/ 后执行 unbind：解除绑定，status --check 失败，但 p2 目录与 p1 记忆数据完好无损
+    fs.rmSync(path.join(repoA, "docs"), { recursive: true, force: true })
+    const unbound = runBin(["unbind"], { cwd: repoA, homeDir })
+    assert.match(unbound.stdout, /已解除/)
+    runBin(["status", "--check"], { cwd: repoA, homeDir, expectFail: true })
+    assert.equal(fs.existsSync(p1.dir), true)
+    assert.equal(fs.existsSync(p2.dir), true)
+    assert.equal(
+      fs.readdirSync(p1.dir).some((f) => f.endsWith(".md") && f !== "INDEX.md"),
+      true,
+    )
   })
 })

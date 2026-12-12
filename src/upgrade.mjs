@@ -152,8 +152,10 @@ export function upgradeCli({
       const childEnv = {
         ...process.env,
         HOME: resolvedEnv.homeDir,
+        USERPROFILE: resolvedEnv.homeDir,
         UNI_MEMORY_HOME: resolvedEnv.cliHome,
         UNI_MEMORY_BIN_DIR: resolvedEnv.binDir,
+        UNI_MEMORY_STORE_DIR: resolvedEnv.globalStoreDir,
       }
       if (env || process.env.UNI_MEMORY_TEST_HOME) {
         childEnv.UNI_MEMORY_TEST_HOME = resolvedEnv.homeDir

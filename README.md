@@ -94,9 +94,15 @@ uni-memory install -g --refresh
 ```bash
 cd /path/to/your-project
 
-# 初始化 docs/memory/（Node >= 22.5 交互终端可选择 Markdown 或 SQLite）
-# 推荐顺便安装 pre-commit hook，提交前自动拦截密钥泄漏与格式问题
+# 交互终端下按两步依次选择：
+#   1) 存储位置：项目级 (docs/memory/) 或 全局级 (~/.uni-memory/projects/<uuid>/)
+#   2) 存储格式：Markdown 文件 或 SQLite 数据库（Node >= 22.5）
 uni-memory init --install-git-hook
+
+# 也可以直接用参数一步初始化（例如：全局多工作树零污染 + SQLite）
+uni-memory init --scope global --storage sqlite --yes
+# 或使用快捷别名 -g
+uni-memory init -g --storage sqlite --name my-app --yes
 
 # 可选：若需要团队共享项目级 AGENTS.md 或使用 Cursor / TRAE 等无全局规则文件的 IDE
 uni-memory install
@@ -105,19 +111,20 @@ uni-memory install
 初始化完成后，可以跑一次体检确认状态：
 
 ```bash
-uni-memory doctor -g   # 检查全局 Skill 软链与提示词
-uni-memory doctor      # 检查当前项目记忆目录与健康度
+uni-memory status      # 查看当前项目生效的作用域、后端、UUID 与路径
+uni-memory doctor -g   # 检查全局 Skill 软链、v3 提示词与 ~/.uni-memory/ 注册表健康度
+uni-memory doctor      # 检查当前项目记忆、双存储冲突与健康度
 ```
 
 ---
 
 ## 日常工作流（AI 怎么用，人怎么管）
 
-启用 `docs/memory/` 后，接入的 AI 编程助手会按统一流程协作：
+启用项目级（`docs/memory/`）或全局级（`~/.uni-memory/`）记忆后，接入的 AI 编程助手会按统一流程协作：
 
 ```text
 [任务开始]
-   ├─ 检查项目是否存在 docs/memory/（没有则完全跳过）
+   ├─ 检查 docs/memory/ 或静默运行 uni-memory status --check（未初始化则完全跳过）
    ├─ uni-memory context <待改文件...> --git-diff   # 按文件与 git 变更预取（自动附带置顶铁律）
    ├─ uni-memory search "<关键词>" --brief         # 补充关键词检索（支持中英文混合分词）
    └─ uni-memory get <id>                          # 按需打开最多 3 条完整记忆
@@ -153,57 +160,70 @@ uni-memory doctor      # 检查当前项目记忆目录与健康度
 
 ---
 
-## 存储后端：Markdown vs SQLite
+## 存储位置与后端：项目级 vs 全局级 × Markdown vs SQLite
 
-`uni-memory` 同时提供 **Markdown** 与 **SQLite** 两种存储后端，命令行为与防泄密/校验能力完全一致，可按协作方式自由选择。
+`uni-memory` 将**存储位置（`project` / `global`）**与**存储格式（`markdown` / `sqlite`）**完全解耦，四类组合均可自由选用并随时无损互迁：
+
+| 存储位置 | 目录路径 | 适用场景 | 核心特点 |
+| --- | --- | --- | --- |
+| **项目级（`project`）** | `<root>/docs/memory/` | 团队共享、记忆进 Git 做 PR Review | 优先级最高（与全局并存时优先读写）；SQLite 使用 `DELETE` 单文件模式避免残留 `-wal`/`-shm` |
+| **全局级（`global`）** | `~/.uni-memory/projects/<uuid>/`（支持 `UNI_MEMORY_STORE_DIR` 自定义） | 多 `git worktree` 并行开发、不想污染公司/开源仓库 | **零仓库文件痕迹**；通过 `git-common-dir` + 归一化 `origin` 远程地址自动识别所有工作树与重 clone；SQLite 自动启用 `WAL` 并发模式 |
 
 ### 对比与选型建议
 
 | 维度 | Markdown 模式（默认） | SQLite 模式（需 Node.js ≥ 22.5） |
 | --- | --- | --- |
-| **适用场景** | 团队协作、记忆需要进 Git 做 PR Code Review | 个人高频开发、记忆体量大、不想在仓库堆 `.md` 文件 |
-| **数据形态** | 每条记忆一个 `.md` 文件 + `INDEX.md` + `HISTORY.md` | 单文件 `docs/memory/memory.db`（`DELETE` 日志模式，无 `-wal`/`-shm` 残留） |
+| **适用场景** | 团队协作、记忆需要进 Git 做 PR Code Review | 个人高频开发、多工作树共享、记忆体量大 |
+| **数据形态** | 每条记忆一个 `.md` 文件 + `INDEX.md` + `HISTORY.md` | 单文件 `memory.db`（项目级 `DELETE` 无侧边文件；全局级 `WAL` 支持多工作树并发） |
 | **检索方式** | 内存混合分词匹配 + 路径/标签加权 | SQLite **FTS5 BM25**（预建中文 2-gram 与英文驼峰分词索引） |
-| **Git 入库策略** | 默认入库，随代码版本演进 | 初始化默认写入 `docs/memory/.gitignore` 忽略 `memory.db*`（加 `--track-db` 可改为入库） |
+| **Git 入库策略** | 项目级默认入库；全局级完全不进仓库 | 项目级默认写入 `docs/memory/.gitignore` 忽略 `memory.db*`（`--track-db` 可入库）；全局级不进仓库 |
 | **索引维护** | CLI 读写自动更新；手改 `.md` 后需 `uni-memory index` | 写入即实时更新索引，无需手动重建 |
 
-### 两种模式的 `docs/memory/` 目录结构
+### 目录结构一览
 
 ```text
-# Markdown 模式（默认）
+# 项目级（<root>/docs/memory/）
 docs/memory/
 ├── RULES.md                    # 项目记忆规则（CLI 自动生成，请勿改名）
-├── INDEX.md                    # 生效记忆索引与核心铁律（超过 40 条自动生成模块导航）
-├── HISTORY.md                  # 仅当存在 stale/superseded 记忆时自动拆分生成
-├── config.json                 # 可选，项目策略配置
-├── 2026-12-05-xxx.md           # 单条记忆（YAML frontmatter + Markdown 正文）
-└── archive/2026-12/...         # uni-memory gc --write 归档的历史记忆
+├── config.json                 # 项目策略配置（如 { "storage": "sqlite" }）
+├── INDEX.md / HISTORY.md / *.md # Markdown 模式产物
+└── memory.db / .gitignore      # SQLite 模式产物
 
-# SQLite 模式
-docs/memory/
-├── RULES.md                    # 项目记忆规则
-├── config.json                 # 含 { "storage": "sqlite" }
-├── .gitignore                  # 默认忽略 memory.db*（传入 --track-db 时不生成）
-└── memory.db                   # SQLite 单文件数据库（含 memories、memories_fts 与归档记录）
+# 全局级（~/.uni-memory/）
+~/.uni-memory/
+├── registry.json               # 自动索引缓存（缺失或损坏时自动从各项目 meta.json 重建）
+└── projects/<uuid>/            # 不可变 UUID 隔离目录（每个项目独立建库）
+    ├── meta.json               # 本机绑定信息（gitCommonDirs / remoteUrls / paths）
+    ├── config.json             # 可移植记忆配置（迁回项目级时不含任何本机路径）
+    ├── memory.db 或 *.md       # 记忆数据
+    └── backup-project-memory/  # 从 docs/memory/ 迁入全局时的原目录无损备份
 ```
 
-### 双向无损迁移与残留清理
+### 跨作用域与跨格式无损迁移
 
-随时可以在两种后端间切换，活跃条目与归档条目都会完整保留：
+随时可以在 `project <-> global` 与 `markdown <-> sqlite` 之间单独或组合迁移，活跃与归档条目全部保留：
 
 ```bash
-# Markdown → SQLite（默认忽略 memory.db*；加 --track-db 允许入库）
+# 仅切换存储格式（同作用域内）
 uni-memory migrate --to sqlite
-
-# SQLite → Markdown（重建所有 .md、archive/、INDEX.md 与 HISTORY.md）
 uni-memory migrate --to markdown
 
-# 迁移默认保留旧后端文件作为备份；确认无误后可先预览再清理残留备份
+# 将已有 docs/memory/ 迁入全局存储（可同时转为 sqlite）
+# 校验通过后默认将原 docs/memory/ 移至 backup-project-memory/，使全局存储立即生效且可无损回滚
+uni-memory migrate --scope global --to sqlite
+
+# 若希望保留原 docs/memory/（注意项目级优先规则，全局暂不生效），可加 --keep-source
+uni-memory migrate --scope global --keep-source
+
+# 将全局记忆迁回项目级 docs/memory/（自动生成 RULES.md 并剥离本机绑定路径；加 --clean 顺便清理全局副本）
+uni-memory migrate --scope project --to markdown
+
+# 清理迁移后残留的非当前后端备份文件
 uni-memory clean --dry-run
 uni-memory clean
 ```
 
-> 说明：`uni-memory migrate` 支持加 `--clean` 在迁移完成后一步清理旧后端数据；单独运行 `uni-memory clean` 绝不会删除当前正在使用的存储数据，也不会碰 `RULES.md` 和 `config.json`。
+> 说明：`uni-memory migrate` 会在临时目录完成写入并跑通 `check` 校验后才正式切换，校验失败自动回滚不损原数据；单独运行 `uni-memory clean` 绝不会删除当前正在使用的存储数据，也不会碰 `RULES.md`、`config.json` 与 `meta.json`。
 
 ---
 
@@ -248,8 +268,13 @@ uni-memory clean
 | 命令 | 说明 |
 | --- | --- |
 | `uni-memory install -g` | 全局接入 Agent（交互总览支持全新安装 / 增删 Agent / 刷新；`--agents auto\|all\|a,b`、`--refresh`、`--dry-run`、`--yes`） |
-| `uni-memory uninstall -g` | 全局卸载提示词块、单技能软链与全局 Skill（**默认保留 CLI**；加 `--purge-cli` 清理受管 CLI，npm 安装则打印 `npm uninstall -g` 指引） |
-| `uni-memory init [--storage markdown\|sqlite] [--track-db] [--install-git-hook]` | 在当前项目创建并启用 `docs/memory/`（Node ≥ 22.5 首次交互可选 Markdown / SQLite） |
+| `uni-memory uninstall -g` | 全局卸载提示词块、单技能软链与全局 Skill（**默认保留 CLI 与 `~/.uni-memory/` 数据**；加 `--purge-cli` 仅清理受管 CLI，绝不删全局记忆数据） |
+| `uni-memory init [--scope project\|global] [-g] [--storage markdown\|sqlite] [--name <名>]` | 初始化项目记忆（交互终端两步选位置与格式；无参数/`--yes` 默认 `project + markdown`；支持 `--track-db`、`--install-git-hook`） |
+| `uni-memory status [--check] [--json]` | 查看当前项目生效的作用域、存储后端、UUID 与冲突提醒（`--check` 供 Agent 快速探针） |
+| `uni-memory projects [--json]` | 列出 `~/.uni-memory/` 中全部全局项目、记忆计数与绑定路径 |
+| `uni-memory bind <uuid前缀> [--force]` | 按唯一前缀将当前目录重绑到指定全局项目（默认防串台拦截，支持移动非 Git 目录/更换 remote 后重连） |
+| `uni-memory unbind` | 解除当前目录与全局记忆库的绑定（保留全局目录与记忆数据不删） |
+| `uni-memory rename <新项目名> [--uuid <前缀>]` | 修改全局记忆项目的显示名称并同步 `registry.json`（不改 UUID 与数据路径） |
 | `uni-memory install` | 项目级规则接入（检测到全局 Skill 时跳过本地技能；`--with-skill` 强制安装本地技能） |
 | `uni-memory uninstall` | 项目级卸载规则块、Git hook 与旧版 v1 插件/技能（**默认保留 `docs/memory/` 数据**；`--purge-data` 才删数据） |
 | `uni-memory upgrade [--ref <ref>]` | 按安装方式自动分流：Git 克隆自动拉取并刷新全局资产；`--link` / `npm link` 跳过 `git pull` 仅刷新资产；`npm` 全局或本地拷贝打印对应手动命令 |
@@ -272,7 +297,7 @@ uni-memory clean
 | `uni-memory stale <id>` / `touch <id> [--activate]` | 标记过期或复核确认仍有效（同步刷新 `verified_commit`） |
 | `uni-memory index` / `check [--staged] [--strict]` | Markdown 模式重建 `INDEX.md` / `HISTORY.md`（SQLite 实时索引）；校验格式、来源、源码漂移与敏感信息 |
 | `uni-memory gc [--write]` / `stats [--json]` | 归档长期废弃条目；输出健康度报告（含当前存储后端与体积） |
-| `uni-memory migrate --to sqlite\|markdown [--force] [--clean]` | 在 Markdown 与 SQLite 存储后端间无损双向迁移（含归档条目） |
+| `uni-memory migrate [--scope global\|project] [--to sqlite\|markdown] [--force] [--clean] [--keep-source]` | 在项目级/全局级与 Markdown/SQLite 之间无损迁移（支持单维或组合迁移，校验失败自动回滚） |
 | `uni-memory clean [--dry-run] [--json]` | 清理迁移后残留的非当前存储后端备份文件 |
 
 > 运行 `uni-memory <子命令> --help` 可查看对应命令完整选项。
@@ -306,9 +331,10 @@ uni-memory clean
 
 - **防密钥泄漏拦截**：`new`、`edit`、`check` 与 `pre-commit` 会扫描常见 API Key、Token、私钥、带密码的连接串等敏感模式；命中时直接阻断写入或提交，也可加 `--redact` 自动脱敏为 `{env:REDACTED}`。
 - **不破坏既有 Agent 环境**：
-  - 写入全局提示词时只维护 `<!-- uni-memory:begin v2 --> ... <!-- uni-memory:end -->` 标记块，原有用户指令原样保留。
+  - 写入全局提示词时只维护 `<!-- uni-memory:begin v3 --> ... <!-- uni-memory:end -->` 标记块，原有用户指令原样保留（老用户运行 `uni-memory upgrade` 或 `uni-memory update -g` 即可自动从 `v1`/`v2` 原地升级到 `v3`）。
   - 若目标技能目录里已存在非托管的同名文件夹，默认报错跳过，绝不擅自覆盖（需明确加 `--force`）。
-- **不污染未启用仓库**：全局提示词自带门控条件，普通仓库没有 `docs/memory/` 时 AI 完全跳过，不建目录、不在回复末尾强行输出多余内容。
+- **不污染未启用仓库**：全局提示词自带门控条件，普通仓库既无 `docs/memory/` 且未初始化全局记忆时 AI 完全跳过，不建目录、不在回复末尾强行输出多余内容。
+- **卸载不删全局记忆数据**：`uni-memory uninstall -g` 即使附带 `--purge-cli` 也绝不会删除 `~/.uni-memory/` 中的用户项目记忆数据。
 
 ---
 

@@ -1,4 +1,4 @@
-export const BLOCK_VERSION = 2
+export const BLOCK_VERSION = 3
 export const MARK_BEGIN = `<!-- uni-memory:begin v${BLOCK_VERSION} -->`
 export const MARK_END = "<!-- uni-memory:end -->"
 export const FILE_MARK = `<!-- uni-memory:file v${BLOCK_VERSION} -->`

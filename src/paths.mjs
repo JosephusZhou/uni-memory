@@ -101,6 +101,9 @@ export function resolveEnv(options = {}) {
   const binDir = path.resolve(
     options.binDir || process.env.UNI_MEMORY_BIN_DIR || path.join(homeDir, ".local", "bin"),
   )
+  const globalStoreDir = path.resolve(
+    options.globalStoreDir || process.env.UNI_MEMORY_STORE_DIR || path.join(homeDir, ".uni-memory"),
+  )
   const canonicalGlobalSkillsDir = path.join(homeDir, ".agents", "skills")
   const canonicalGlobalSkillDir = path.join(canonicalGlobalSkillsDir, SKILL_NAME)
 
@@ -133,6 +136,7 @@ export function resolveEnv(options = {}) {
     homeDir,
     cliHome,
     binDir,
+    globalStoreDir,
     cliBinPath,
     cliBinPaths: [cliBinPath, path.join(binDir, "uni-memory.cmd")],
     canonicalGlobalSkillsDir,

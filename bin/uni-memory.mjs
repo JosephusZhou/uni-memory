@@ -26,12 +26,19 @@ export function printHelp() {
 
 安装与管理命令：
   install [-g]       接入 Agent（-g 全局安装单技能软链与提示词；不带 -g 项目级规则接入）
-  uninstall [-g]     卸载接入（-g 全局卸载，默认保留 CLI；不带 -g 清理项目规则与旧版 v1 遗留）
-  init               在当前项目初始化并启用 docs/memory/（可选 --install-git-hook）
+  uninstall [-g]     卸载接入（-g 全局卸载，保留 CLI 与 ~/.uni-memory/ 数据；不带 -g 清理项目规则与旧版 v1 遗留）
+  init               初始化项目记忆（支持项目级 docs/memory/ 或全局级 ~/.uni-memory/，可选 Markdown / SQLite）
   update [-g]        从当前已装 CLI 同步刷新全局（-g）或项目模板与技能
   upgrade            按安装方式升级 CLI（Git 自动拉取 / npm 输出命令）并刷新全局资产
   agents             查看支持的 Agent、本机检测结果与全局接入状态
-  doctor [-g]        体检全局软链与提示词（-g）或当前项目记忆与旧版冲突
+  doctor [-g]        体检全局软链、提示词与全局存储（-g）或当前项目记忆与双存储/旧版冲突
+
+全局与状态管理命令：
+  status             查看当前项目生效的作用域、存储后端与路径（--check 供 Agent 快速探针，--json）
+  projects           列出 ~/.uni-memory/ 中所有全局记忆项目与统计（支持 --json）
+  bind <uuid前缀>    将当前目录绑定到指定全局记忆库（支持唯一前缀，--force 覆盖现有绑定）
+  unbind             解除当前目录与全局记忆库的绑定（不删除记忆数据）
+  rename <新项目名>  修改全局记忆项目的显示名称（可用 --uuid <前缀> 指定其他全局项目）
 
 记忆操作命令：
   context [路径...]  按文件或 --git-diff 预取相关记忆
@@ -50,7 +57,7 @@ export function printHelp() {
   touch <id>         确认记忆仍有效并刷新 verified_commit
   gc                 归档清理长期废弃记忆（默认干跑，--write 落盘）
   stats              输出项目记忆健康度报告
-  migrate            在 Markdown 与 SQLite 存储后端间无损互转（--to sqlite|markdown）
+  migrate            在 Markdown/SQLite 与 project/global 间无损迁移（--to / --scope）
   clean              清理迁移后遗留的非当前存储后端备份文件（支持 --dry-run / --json）
 
 全局选项：

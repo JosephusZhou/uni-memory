@@ -1,10 +1,31 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import {
+  atomicWriteFile,
+  BACKUP_PROJECT_DIR_NAME,
+  findGlobalProjectByPrefix,
+  getGlobalStoreDir,
+  getProjectIdentity,
+  getRegisteredPathsSet,
+  globalProjectDir,
+  listGitWorktreePaths,
+  lookupGlobalMatch,
+  normalizeComparePath,
+  normalizeProjectMeta,
+  readProjectMeta,
+  readRegistry,
+  removeGlobalProjectFromRegistry,
+  resolveMemoryStore,
+  saveProjectMetaAndSyncRegistry,
+  syncSleepMs,
+} from "./global-store.mjs"
 import { detectLegacyHooks, formatProjectLegacyHookWarnings } from "./legacy-hooks.mjs"
+import { ASSETS_DIR, readPackageVersion } from "./paths.mjs"
 import {
   assertSqliteSupported,
   initSqliteDb,
@@ -96,7 +117,12 @@ function usage() {
   uni-memory touch <id> [--note <说明>] [--activate]
   uni-memory gc [--write] [--superseded-days 90] [--stale-days 180] [--json]
   uni-memory stats [--no-git] [--json]
-  uni-memory migrate --to <sqlite|markdown> [--force] [--clean] [--track-db]
+  uni-memory status [--check] [--json] [--root <目录>]
+  uni-memory projects [--json]
+  uni-memory bind <uuid-or-prefix> [--force] [--root <目录>]
+  uni-memory unbind [--root <目录>]
+  uni-memory rename <新项目名> [--uuid <前缀>] [--root <目录>]
+  uni-memory migrate --to <sqlite|markdown> [--scope <global|project>] [--force] [--clean] [--keep-source] [--track-db]
   uni-memory clean [--dry-run] [--force] [--json]
 
 new 选项：
@@ -140,12 +166,21 @@ search 选项：
   --json                输出 JSON
 
 说明：
-  记忆固定放在 <root>/docs/memory/，索引由本脚本生成，不要手改。
-  可选配置文件：<root>/docs/memory/config.json。`)
+  支持项目级（<root>/docs/memory/）与全局级（~/.uni-memory/projects/<uuid>/）两种存储位置，
+  项目级优先于全局级。索引由本脚本生成，不要手改。
+
+status / projects / bind / unbind / rename 选项：
+  status --check        快速探测当前项目是否已初始化（未初始化时非零退出，供 Agent 门控使用）
+  status --json         以 JSON 输出当前作用域、后端、存储路径、UUID 与冲突告警
+  projects --json       以 JSON 列出本机所有全局记忆项目及记忆统计
+  bind <prefix>         按完整 UUID 或唯一前缀将当前项目绑定到指定全局记忆库（--force 允许覆盖现有绑定）
+  unbind                解除当前目录与全局记忆库的绑定（不会删除全局记忆数据）
+  rename <新项目名>     修改当前全局记忆项目的显示名称（可用 --uuid <前缀> 指定其他全局项目）`)
 }
 
-export function findRoot(start = process.cwd()) {
+export function findRoot(start = process.cwd(), env) {
   let current = path.resolve(start)
+  const registeredPaths = getRegisteredPathsSet(env)
   while (true) {
     const markers = [
       path.join(current, ...MEMORY_DIR),
@@ -155,37 +190,79 @@ export function findRoot(start = process.cwd()) {
       path.join(current, ".opencode"),
     ]
     if (markers.some((item) => fs.existsSync(item))) return current
+    if (registeredPaths.size > 0 && registeredPaths.has(normalizeComparePath(current))) {
+      return current
+    }
     const parent = path.dirname(current)
     if (parent === current) return path.resolve(start)
     current = parent
   }
 }
 
-export function memoryDir(root) {
-  return path.join(root, ...MEMORY_DIR)
+export function resolveStoreContext(rootOrStore, options = {}) {
+  if (rootOrStore && typeof rootOrStore === "object" && typeof rootOrStore.projectRoot === "string") {
+    return rootOrStore
+  }
+  return resolveMemoryStore(rootOrStore, {
+    env: options.env,
+    autoBind: options.autoBind ?? true,
+    checkShadowedGlobal: options.checkShadowedGlobal ?? false,
+  })
 }
 
-export function indexPath(root) {
-  return path.join(memoryDir(root), INDEX_NAME)
+function effectiveStoreDir(store) {
+  return store.storeDir || path.join(store.projectRoot, ...MEMORY_DIR)
 }
 
-export function historyPath(root) {
-  return path.join(memoryDir(root), HISTORY_NAME)
+function sqliteTargetFor(store) {
+  return {
+    storeDir: effectiveStoreDir(store),
+    scope: store.scope === "global" ? "global" : "project",
+  }
 }
 
-export function configPath(root) {
-  return path.join(memoryDir(root), CONFIG_NAME)
+function formatStorePath(store, filePath) {
+  if (!filePath) return ""
+  if (store.scope === "global") {
+    return path.resolve(filePath).split(path.sep).join("/")
+  }
+  return rel(store.projectRoot, filePath)
+}
+
+export function projectMemoryDir(root) {
+  return path.join(path.resolve(root), ...MEMORY_DIR)
+}
+
+export function memoryDir(root, options) {
+  const store = resolveStoreContext(root, options)
+  return effectiveStoreDir(store)
+}
+
+export function indexPath(root, options) {
+  return path.join(memoryDir(root, options), INDEX_NAME)
+}
+
+export function historyPath(root, options) {
+  return path.join(memoryDir(root, options), HISTORY_NAME)
+}
+
+export function configPath(root, options) {
+  return path.join(memoryDir(root, options), CONFIG_NAME)
 }
 
 export function rel(root, file) {
   return path.relative(root, file).split(path.sep).join("/")
 }
 
-export function loadConfig(root) {
-  const file = configPath(root)
+export function loadConfig(root, options = {}) {
+  const store = resolveStoreContext(root, options)
   const config = { ...DEFAULT_CONFIG }
+  if (store.scope === "none") {
+    return { config, exists: false, errors: [], store }
+  }
+  const file = path.join(store.storeDir, CONFIG_NAME)
   if (!fs.existsSync(file)) {
-    return { config, exists: false, errors: [] }
+    return { config, exists: false, errors: [], store }
   }
   let parsed
   try {
@@ -195,6 +272,7 @@ export function loadConfig(root) {
       config,
       exists: true,
       errors: [`config.json 解析失败：${error.message}`],
+      store,
     }
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -202,6 +280,7 @@ export function loadConfig(root) {
       config,
       exists: true,
       errors: ["config.json 根节点必须是 JSON 对象"],
+      store,
     }
   }
 
@@ -239,7 +318,7 @@ export function loadConfig(root) {
     }
   }
 
-  return { config, exists: true, errors }
+  return { config, exists: true, errors, store }
 }
 
 export function parseArgs(argv) {
@@ -248,7 +327,7 @@ export function parseArgs(argv) {
     "strict", "all", "include-stale", "include-archive", "brief", "json",
     "git-diff", "redact", "strict-dedupe", "activate", "pinned", "draft",
     "active", "no-git", "write", "dry-run", "staged", "delete", "force",
-    "clean", "track-db",
+    "clean", "track-db", "check", "keep-source",
   ])
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -583,13 +662,15 @@ function parseEntryFile(file, name, archived = false) {
   }
 }
 
-export function isSqliteStorage(root) {
-  return loadConfig(root).config.storage === "sqlite"
+export function isSqliteStorage(root, options = {}) {
+  return loadConfig(root, options).config.storage === "sqlite"
 }
 
-export function readMarkdownEntries(root) {
-  const dir = memoryDir(root)
-  if (!fs.existsSync(dir)) return []
+export function readMarkdownEntries(root, options = {}) {
+  const store = resolveStoreContext(root, options)
+  if (store.scope === "none") return []
+  const dir = store.storeDir
+  if (!dir || !fs.existsSync(dir)) return []
   return fs
     .readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isFile())
@@ -599,8 +680,10 @@ export function readMarkdownEntries(root) {
     .map((name) => parseEntryFile(path.join(dir, name), name, false))
 }
 
-export function readMarkdownArchivedEntries(root) {
-  const archiveRoot = path.join(memoryDir(root), ARCHIVE_DIR)
+export function readMarkdownArchivedEntries(root, options = {}) {
+  const store = resolveStoreContext(root, options)
+  if (store.scope === "none") return []
+  const archiveRoot = path.join(store.storeDir, ARCHIVE_DIR)
   if (!fs.existsSync(archiveRoot)) return []
   const result = []
   const walk = (dir) => {
@@ -620,14 +703,18 @@ export function readMarkdownArchivedEntries(root) {
   return result.sort((a, b) => a.file.localeCompare(b.file))
 }
 
-export function readEntries(root) {
-  if (isSqliteStorage(root)) return sqliteListEntries(root, { archived: false })
-  return readMarkdownEntries(root)
+export function readEntries(root, options = {}) {
+  const store = resolveStoreContext(root, options)
+  if (store.scope === "none") return []
+  if (isSqliteStorage(store)) return sqliteListEntries(sqliteTargetFor(store), { archived: false })
+  return readMarkdownEntries(store)
 }
 
-export function readArchivedEntries(root) {
-  if (isSqliteStorage(root)) return sqliteListEntries(root, { archived: true })
-  return readMarkdownArchivedEntries(root)
+export function readArchivedEntries(root, options = {}) {
+  const store = resolveStoreContext(root, options)
+  if (store.scope === "none") return []
+  if (isSqliteStorage(store)) return sqliteListEntries(sqliteTargetFor(store), { archived: true })
+  return readMarkdownArchivedEntries(store)
 }
 
 function findEntryById(entries, rawId) {
@@ -852,7 +939,7 @@ function formatHistoryRow(entry) {
   return `| ${cell(entry.updated || entry.created || "—")} | \`${cell(entry.type)}\` | [${cell(entry.title)}](./${entry.name}) | ${cell(entry.scope)} | ${tags} | ${cell(entry.status)}${ref} |`
 }
 
-export function buildIndex(entries, root, config = DEFAULT_CONFIG) {
+export function buildIndex(entries, root, config = DEFAULT_CONFIG, options = {}) {
   const latest = entries.reduce(
     (max, entry) => (entry.updated && entry.updated > max ? entry.updated : max),
     "",
@@ -878,7 +965,8 @@ export function buildIndex(entries, root, config = DEFAULT_CONFIG) {
   const pinnedEntries = activeEntries.filter((entry) => entry.pinned)
   const draftEntries = sorted.filter((entry) => entry.status === "draft")
   const historyEntries = sorted.filter((entry) => entry.status === "stale" || entry.status === "superseded")
-  const scriptRel = rel(root, fileURLToPath(import.meta.url))
+  const cmdPrefix =
+    options.scope === "global" ? "uni-memory" : `node ${rel(root, fileURLToPath(import.meta.url))}`
 
   const incomplete = sorted.filter(
     (entry) =>
@@ -893,7 +981,7 @@ export function buildIndex(entries, root, config = DEFAULT_CONFIG) {
     "# 项目记忆索引",
     "",
     "> 本文件由 uni-memory 脚本生成，请勿手改。",
-    `> 重建：\`node ${scriptRel} index\``,
+    `> 重建：\`${cmdPrefix} index\``,
     `> 最后更新：${date}`,
     "",
     "## 概览",
@@ -905,7 +993,7 @@ export function buildIndex(entries, root, config = DEFAULT_CONFIG) {
 
   if (draftEntries.length) {
     lines.push(
-      `- 待审草稿：${draftEntries.length} 条（不参与日常召回，运行 \`node ${scriptRel} drafts\` 查看并审批）`,
+      `- 待审草稿：${draftEntries.length} 条（不参与日常召回，运行 \`${cmdPrefix} drafts\` 查看并审批）`,
     )
   }
 
@@ -950,7 +1038,7 @@ export function buildIndex(entries, root, config = DEFAULT_CONFIG) {
       "",
       "## 模块导航",
       "",
-      `> 生效记忆较多，可先按模块定位后运行 \`node ${scriptRel} search "<关键词>" --scope <范围>\`。`,
+      `> 生效记忆较多，可先按模块定位后运行 \`${cmdPrefix} search "<关键词>" --scope <范围>\`。`,
       "",
       "| 范围 | 生效条数 | 常用标签 | 最近更新 |",
       "| --- | --- | --- | --- |",
@@ -991,7 +1079,7 @@ export function buildIndex(entries, root, config = DEFAULT_CONFIG) {
   return lines.join("\n")
 }
 
-export function buildHistory(entries, root) {
+export function buildHistory(entries, root, options = {}) {
   const historyEntries = sortEntriesDesc(
     entries.filter((entry) => entry.status === "stale" || entry.status === "superseded"),
   )
@@ -1000,13 +1088,14 @@ export function buildHistory(entries, root) {
     "",
   )
   const date = latest || today()
-  const scriptRel = rel(root, fileURLToPath(import.meta.url))
+  const rebuildCmd =
+    options.scope === "global" ? "uni-memory index" : `node ${rel(root, fileURLToPath(import.meta.url))} index`
 
   const lines = [
     "# 历史记忆清单",
     "",
     "> 本文件由 uni-memory 脚本生成，请勿手改；仅收录 `stale` 与 `superseded` 记忆，不参与默认检索。",
-    `> 重建：\`node ${scriptRel} index\``,
+    `> 重建：\`${rebuildCmd}\``,
     `> 最后更新：${date}`,
     "",
     "| 更新日期 | 类型 | 标题 | 范围 | 标签 | 状态 |",
@@ -1018,13 +1107,12 @@ export function buildHistory(entries, root) {
 }
 
 function writeAtomic(file, content) {
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
-  fs.writeFileSync(tmp, content, "utf8")
-  fs.renameSync(tmp, file)
+  atomicWriteFile(file, content)
 }
 
-export function rebuildIndex(root, quiet = false) {
-  const { config } = loadConfig(root)
+export function rebuildIndex(root, quiet = false, options = {}) {
+  const store = resolveStoreContext(root, options)
+  const { config } = loadConfig(store)
   if (config.storage === "sqlite") {
     assertSqliteSupported()
     if (!quiet) {
@@ -1032,11 +1120,13 @@ export function rebuildIndex(root, quiet = false) {
     }
     return false
   }
-  const dir = memoryDir(root)
+  const dir = effectiveStoreDir(store)
   fs.mkdirSync(dir, { recursive: true })
-  const entries = readEntries(root)
-  const content = buildIndex(entries, root, config)
-  const file = indexPath(root)
+  const activeStore =
+    store.scope === "none" ? { ...store, scope: "project", storeDir: dir } : store
+  const entries = readEntries(activeStore)
+  const content = buildIndex(entries, activeStore.projectRoot, config, { scope: activeStore.scope })
+  const file = path.join(dir, INDEX_NAME)
   const current = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : ""
   let changed = false
 
@@ -1046,9 +1136,9 @@ export function rebuildIndex(root, quiet = false) {
   }
 
   const historyEntries = entries.filter((e) => e.status === "stale" || e.status === "superseded")
-  const hFile = historyPath(root)
+  const hFile = path.join(dir, HISTORY_NAME)
   if (historyEntries.length > 0) {
-    const hContent = buildHistory(entries, root)
+    const hContent = buildHistory(entries, activeStore.projectRoot, { scope: activeStore.scope })
     const hCurrent = fs.existsSync(hFile) ? fs.readFileSync(hFile, "utf8") : ""
     if (hCurrent !== hContent) {
       writeAtomic(hFile, hContent)
@@ -1060,8 +1150,8 @@ export function rebuildIndex(root, quiet = false) {
   }
 
   if (!quiet) {
-    if (changed) ok(`索引已更新：${rel(root, file)}（${entries.length} 条）`)
-    else ok(`索引已是最新：${rel(root, file)}（${entries.length} 条）`)
+    if (changed) ok(`索引已更新：${formatStorePath(activeStore, file)}（${entries.length} 条）`)
+    else ok(`索引已是最新：${formatStorePath(activeStore, file)}（${entries.length} 条）`)
   }
   return entries
 }
@@ -1289,17 +1379,23 @@ export function searchEntries(root, query, options = {}) {
     includeStale = false,
     all = false,
     includeArchive = false,
+    env,
   } = options
+
+  const store = resolveStoreContext(root, { env })
+  if (store.scope === "none") {
+    return { total: 0, items: [], initialized: false, scope: "none" }
+  }
 
   const queryInfo = tokenizeQuery(query)
   if (!queryInfo.units.length && !queryInfo.phrases.length) {
-    return { total: 0, items: [] }
+    return { total: 0, items: [], initialized: true, scope: store.scope }
   }
 
-  const normalizedFile = file ? normalizeInputPath(root, file).toLowerCase() : ""
-  const { config } = loadConfig(root)
+  const normalizedFile = file ? normalizeInputPath(store.projectRoot, file).toLowerCase() : ""
+  const { config } = loadConfig(store)
   if (config.storage === "sqlite") {
-    return sqliteSearchEntries(root, queryInfo, {
+    const res = sqliteSearchEntries(sqliteTargetFor(store), queryInfo, {
       limit,
       type: type ? String(type) : "",
       scope: scope ? String(scope) : "",
@@ -1310,10 +1406,11 @@ export function searchEntries(root, query, options = {}) {
       all,
       includeArchive,
     })
+    return { ...res, initialized: true, scope: store.scope }
   }
 
-  let entries = readEntries(root)
-  if (includeArchive) entries = entries.concat(readArchivedEntries(root))
+  let entries = readEntries(store)
+  if (includeArchive) entries = entries.concat(readArchivedEntries(store))
 
   const normalizedTag = tag ? String(tag).toLowerCase() : ""
   const normalizedType = type ? String(type).toLowerCase() : ""
@@ -1364,6 +1461,8 @@ export function searchEntries(root, query, options = {}) {
   return {
     total: scored.length,
     items: scored.slice(0, cap),
+    initialized: true,
+    scope: store.scope,
   }
 }
 
@@ -1378,7 +1477,18 @@ function commonSegmentDepth(a, b) {
 }
 
 export function contextEntries(root, inputPaths = [], options = {}) {
-  const { config } = loadConfig(root)
+  const store = resolveStoreContext(root, { env: options.env })
+  if (store.scope === "none") {
+    return {
+      targets: [],
+      totalMatched: 0,
+      truncated: false,
+      items: [],
+      initialized: false,
+      scope: "none",
+    }
+  }
+  const { config } = loadConfig(store)
   const {
     gitDiff = false,
     limit = config.maxRecallItems,
@@ -1387,15 +1497,15 @@ export function contextEntries(root, inputPaths = [], options = {}) {
   } = options
 
   const seenSet = new Set(seenIds)
-  let targets = inputPaths.map((item) => normalizeInputPath(root, item)).filter(Boolean)
+  let targets = inputPaths.map((item) => normalizeInputPath(store.projectRoot, item)).filter(Boolean)
   if (gitDiff) {
-    targets = dedupe([...targets, ...getGitChangedFiles(root)])
+    targets = dedupe([...targets, ...getGitChangedFiles(store.projectRoot)])
   }
 
   const entries =
     config.storage === "sqlite"
-      ? sqliteListActiveEntries(root, { seenIds })
-      : readEntries(root).filter((entry) => entry.status === "active" && !seenSet.has(entry.id))
+      ? sqliteListActiveEntries(sqliteTargetFor(store), { seenIds })
+      : readEntries(store).filter((entry) => entry.status === "active" && !seenSet.has(entry.id))
   const matched = []
 
   for (const entry of entries) {
@@ -1478,7 +1588,7 @@ export function contextEntries(root, inputPaths = [], options = {}) {
       truncated = combined.length > selected.length
       break
     }
-    const blockText = formatContextItemText(root, item)
+    const blockText = formatContextItemText(store, item)
     if (maxChars > 0 && selected.length > 0 && usedChars + blockText.length > maxChars) {
       truncated = true
       break
@@ -1492,14 +1602,17 @@ export function contextEntries(root, inputPaths = [], options = {}) {
     totalMatched: combined.length,
     truncated,
     items: selected,
+    initialized: true,
+    scope: store.scope,
   }
 }
 
-function formatContextItemText(root, item) {
+function formatContextItemText(rootOrStore, item) {
+  const store = resolveStoreContext(rootOrStore)
   const { entry, reasons } = item
   const pinMark = entry.pinned ? "[pinned] " : ""
   const lines = [
-    `- ${pinMark}[${entry.type}/${entry.confidence}] ${entry.title} (${rel(root, entry.file)})`,
+    `- ${pinMark}[${entry.type}/${entry.confidence}] ${entry.title} (${formatStorePath(store, entry.file)})`,
   ]
   if (reasons.length) lines.push(`  命中：${reasons.join("；")}`)
   if (entry.conclusion) lines.push(`  结论：${entry.conclusion}`)
@@ -1611,17 +1724,20 @@ function normalizeBodyWithHeading(bodyText, title) {
   return `# ${title}\n\n${clean}\n`
 }
 
-export function getEntryById(root, rawId) {
-  if (isSqliteStorage(root)) {
-    return sqliteGetEntry(root, rawId, { includeArchived: true })
+export function getEntryById(root, rawId, options = {}) {
+  const store = resolveStoreContext(root, options)
+  if (store.scope === "none") return null
+  if (isSqliteStorage(store)) {
+    return sqliteGetEntry(sqliteTargetFor(store), rawId, { includeArchived: true })
   }
-  const active = findEntryById(readMarkdownEntries(root), rawId)
+  const active = findEntryById(readMarkdownEntries(store), rawId)
   if (active) return active
-  return findEntryById(readMarkdownArchivedEntries(root), rawId)
+  return findEntryById(readMarkdownArchivedEntries(store), rawId)
 }
 
 function cmdNew(root, args) {
-  const { config } = loadConfig(root)
+  const store = resolveStoreContext(root)
+  const { config } = loadConfig(store)
   const rawTitle = args.title
   if (!rawTitle || rawTitle === true) die("缺少 --title，例如：--title \"Redis 缓存必须主动失效\"")
   let title = String(rawTitle).replace(/\s+/g, " ").trim()
@@ -1664,7 +1780,7 @@ function cmdNew(root, args) {
     }
   }
 
-  const existing = readEntries(root)
+  const existing = readEntries(store)
   const similar = findSimilarEntries(existing, { title, tags, sources })
   if (similar.length) {
     warn("发现可能重复或相关的已有记忆（建议优先更新旧文件或使用 supersede）：")
@@ -1686,10 +1802,12 @@ function cmdNew(root, args) {
 
   const date = today()
   const slug = slugify(title) || "memory"
-  const dir = memoryDir(root)
+  const dir = effectiveStoreDir(store)
   fs.mkdirSync(dir, { recursive: true })
+  const activeStore =
+    store.scope === "none" ? { ...store, scope: "project", storeDir: dir } : store
 
-  const verifiedCommit = status === "active" ? getGitHeadShort(root) : ""
+  const verifiedCommit = status === "active" ? getGitHeadShort(activeStore.projectRoot) : ""
   const isSqlite = config.storage === "sqlite"
   const finalBody =
     rawBody !== null ? normalizeBodyWithHeading(rawBody, title) : buildBodySkeleton({ title: String(title), status, date })
@@ -1697,12 +1815,13 @@ function cmdNew(root, args) {
   let suffix = 2
 
   if (isSqlite) {
-    while (sqliteGetEntry(root, id, { includeArchived: true })) {
+    const target = sqliteTargetFor(activeStore)
+    while (sqliteGetEntry(target, id, { includeArchived: true })) {
       id = `${date}-${slug}-${suffix}`
       suffix += 1
     }
     sqliteUpsertEntry(
-      root,
+      target,
       prepareSqliteEntry({
         id,
         title: String(title),
@@ -1721,7 +1840,7 @@ function cmdNew(root, args) {
         archive_month: "",
       }),
     )
-    ok(`已创建（${status}，sqlite -> ${rel(root, sqliteDbPath(root))}）：${id}`)
+    ok(`已创建（${status}，sqlite -> ${formatStorePath(activeStore, sqliteDbPath(target))}）：${id}`)
   } else {
     let name = `${id}.md`
     while (fs.existsSync(path.join(dir, name))) {
@@ -1745,8 +1864,8 @@ function cmdNew(root, args) {
     })
     const file = path.join(dir, name)
     fs.writeFileSync(file, content, { encoding: "utf8", flag: "wx" })
-    ok(`已创建（${status}）：${rel(root, file)}`)
-    rebuildIndex(root)
+    ok(`已创建（${status}）：${formatStorePath(activeStore, file)}`)
+    rebuildIndex(activeStore)
   }
   if (status === "draft") {
     console.log(`下一步：${rawBody !== null ? "" : "填写正文后"}运行 approve ${id} 审批转正（草稿不会参与默认检索）。`)
@@ -1762,9 +1881,10 @@ function cmdNew(root, args) {
 }
 
 function cmdGet(root, args) {
+  const store = resolveStoreContext(root)
   const targetId = args._[0]
   if (!targetId) die("缺少记忆 ID，例如：get <id> [--json]")
-  const entry = getEntryById(root, targetId)
+  const entry = getEntryById(store, targetId)
   if (!entry) die(`未找到记忆：${targetId}`)
 
   if (args.json) {
@@ -1786,7 +1906,7 @@ function cmdGet(root, args) {
           verified_commit: entry.verified_commit || "",
           archived: Boolean(entry.archived),
           archive_month: entry.archive_month || "",
-          file: rel(root, entry.file),
+          file: formatStorePath(store, entry.file),
           conclusion: entry.conclusion,
           boundary: entry.boundary,
           body: entry.body,
@@ -1808,16 +1928,17 @@ function cmdGet(root, args) {
   if (entry.sources.length) metaLines.push(`sources: ${entry.sources.join(", ")}`)
   if (entry.superseded_by) metaLines.push(`superseded_by: ${entry.superseded_by}`)
   if (entry.verified_commit) metaLines.push(`verified_commit: ${entry.verified_commit}`)
-  metaLines.push(`storage: ${rel(root, entry.file)}`)
+  metaLines.push(`storage: ${formatStorePath(store, entry.file)}`)
 
   console.log(`${metaLines.join("\n")}\n\n${entry.body.trimEnd()}`)
 }
 
 function cmdEdit(root, args) {
+  const store = resolveStoreContext(root)
   const targetId = args._[0]
   if (!targetId) die("缺少记忆 ID，例如：edit <id> --body \"...\" 或 --append-log \"补充说明\"")
 
-  const entries = readEntries(root)
+  const entries = readEntries(store)
   const entry = findEntryById(entries, targetId)
   if (!entry) die(`未找到记忆：${targetId}`)
 
@@ -1903,9 +2024,10 @@ function cmdEdit(root, args) {
     nextBody = appendChangeLog(nextBody, `${date}: ${logText}`)
   }
 
-  if (isSqliteStorage(root)) {
+  if (isSqliteStorage(store)) {
+    const target = sqliteTargetFor(store)
     sqliteUpsertEntry(
-      root,
+      target,
       prepareSqliteEntry({
         ...entry,
         title: nextTitle,
@@ -1917,7 +2039,7 @@ function cmdEdit(root, args) {
         body: nextBody,
       }),
     )
-    ok(`已更新（sqlite -> ${rel(root, sqliteDbPath(root))}）：${entry.id}`)
+    ok(`已更新（sqlite -> ${formatStorePath(store, sqliteDbPath(target))}）：${entry.id}`)
     return
   }
 
@@ -1950,8 +2072,8 @@ function cmdEdit(root, args) {
         body: nextBody,
       })
   writeAtomic(entry.file, rendered)
-  ok(`已更新：${rel(root, entry.file)}`)
-  rebuildIndex(root)
+  ok(`已更新：${formatStorePath(store, entry.file)}`)
+  rebuildIndex(store)
 }
 
 function cmdIndex(root) {
@@ -1959,7 +2081,8 @@ function cmdIndex(root) {
 }
 
 function cmdDrafts(root, args) {
-  const drafts = sortEntriesDesc(readEntries(root).filter((entry) => entry.status === "draft"))
+  const store = resolveStoreContext(root)
+  const drafts = sortEntriesDesc(readEntries(store).filter((entry) => entry.status === "draft"))
   if (args.json) {
     console.log(
       JSON.stringify(
@@ -1974,7 +2097,7 @@ function cmdDrafts(root, args) {
             created: entry.created,
             sources: entry.sources,
             conclusion: entry.conclusion,
-            file: rel(root, entry.file),
+            file: formatStorePath(store, entry.file),
           })),
         },
         null,
@@ -1992,16 +2115,17 @@ function cmdDrafts(root, args) {
   console.log(`待审草稿共 ${drafts.length} 条：`)
   drafts.forEach((entry, idx) => {
     console.log(`\n${idx + 1}. [${entry.type}/${entry.confidence}] ${entry.title}`)
-    console.log(`   id: ${entry.id} · created ${entry.created || "—"} · ${rel(root, entry.file)}`)
+    console.log(`   id: ${entry.id} · created ${entry.created || "—"} · ${formatStorePath(store, entry.file)}`)
     if (entry.conclusion) console.log(`   结论：${entry.conclusion}`)
     if (entry.sources.length) console.log(`   来源：${entry.sources.join(", ")}`)
   })
 }
 
 function cmdApprove(root, args) {
+  const store = resolveStoreContext(root)
   const targetId = args._[0]
   if (!targetId) die("缺少草稿 ID，例如：approve <id> [--note \"核对无误\"]")
-  const entries = readEntries(root)
+  const entries = readEntries(store)
   const entry = findEntryById(entries, targetId)
   if (!entry) die(`未找到记忆：${targetId}`)
   if (entry.status !== "draft") die(`记忆 ${entry.id} 当前状态为 ${entry.status}，不是 draft`)
@@ -2034,12 +2158,12 @@ function cmdApprove(root, args) {
 
   const date = today()
   const noteText = args.note && args.note !== true ? String(args.note).trim() : ""
-  const commit = getGitHeadShort(root)
+  const commit = getGitHeadShort(store.projectRoot)
   const logLine = `${date}: 审批通过，转正为 active${noteText ? `（${noteText}）` : ""}`
 
-  if (isSqliteStorage(root)) {
+  if (isSqliteStorage(store)) {
     sqliteUpsertEntry(
-      root,
+      sqliteTargetFor(store),
       prepareSqliteEntry({
         ...entry,
         status: "active",
@@ -2063,26 +2187,27 @@ function cmdApprove(root, args) {
   writeAtomic(entry.file, next)
 
   ok(`已转正为 active：${entry.id}`)
-  rebuildIndex(root)
+  rebuildIndex(store)
 }
 
 function cmdReject(root, args) {
+  const store = resolveStoreContext(root)
   const targetId = args._[0]
   if (!targetId) die("缺少草稿 ID，例如：reject <id> --reason \"范围过宽\"")
-  const entries = readEntries(root)
+  const entries = readEntries(store)
   const entry = findEntryById(entries, targetId)
   if (!entry) die(`未找到记忆：${targetId}`)
   if (entry.status !== "draft") die(`reject 仅用于 draft 草稿；${entry.id} 当前状态为 ${entry.status}`)
 
   if (args.delete) {
-    if (isSqliteStorage(root)) {
-      sqliteDeleteEntry(root, entry.id)
+    if (isSqliteStorage(store)) {
+      sqliteDeleteEntry(sqliteTargetFor(store), entry.id)
       ok(`已删除草稿：${entry.id}`)
       return
     }
     fs.unlinkSync(entry.file)
     ok(`已删除草稿：${entry.id}`)
-    rebuildIndex(root)
+    rebuildIndex(store)
     return
   }
 
@@ -2090,9 +2215,10 @@ function cmdReject(root, args) {
   const reason = args.reason && args.reason !== true ? String(args.reason).trim() : ""
   const logLine = `${date}: 审批拒绝并归档${reason ? `（${reason}）` : ""}`
 
-  if (isSqliteStorage(root)) {
+  if (isSqliteStorage(store)) {
+    const target = sqliteTargetFor(store)
     sqliteUpsertEntry(
-      root,
+      target,
       prepareSqliteEntry({
         ...entry,
         updated: date,
@@ -2101,12 +2227,12 @@ function cmdReject(root, args) {
         archive_month: "rejected",
       }),
     )
-    ok(`已拒绝并归档（sqlite -> ${rel(root, sqliteDbPath(root))}）：${entry.id}`)
+    ok(`已拒绝并归档（sqlite -> ${formatStorePath(store, sqliteDbPath(target))}）：${entry.id}`)
     return
   }
 
   const next = appendChangeLog(updateFrontmatter(entry.text, { updated: date }), logLine)
-  const rejectDir = path.join(memoryDir(root), ARCHIVE_DIR, "rejected")
+  const rejectDir = path.join(effectiveStoreDir(store), ARCHIVE_DIR, "rejected")
   fs.mkdirSync(rejectDir, { recursive: true })
   let dest = path.join(rejectDir, entry.name)
   let suffix = 2
@@ -2117,14 +2243,15 @@ function cmdReject(root, args) {
   writeAtomic(dest, next)
   fs.unlinkSync(entry.file)
 
-  ok(`已拒绝并归档至：${rel(root, dest)}`)
-  rebuildIndex(root)
+  ok(`已拒绝并归档至：${formatStorePath(store, dest)}`)
+  rebuildIndex(store)
 }
 
 function cmdPin(root, args, enable) {
+  const store = resolveStoreContext(root)
   const targetId = args._[0]
   if (!targetId) die(`缺少记忆 ID，例如：${enable ? "pin" : "unpin"} <id>`)
-  const entries = readEntries(root)
+  const entries = readEntries(store)
   const entry = findEntryById(entries, targetId)
   if (!entry) die(`未找到记忆：${targetId}`)
 
@@ -2136,9 +2263,9 @@ function cmdPin(root, args, enable) {
     }
     const date = today()
     const logLine = `${date}: 标记为核心铁律（pinned）`
-    if (isSqliteStorage(root)) {
+    if (isSqliteStorage(store)) {
       sqliteUpsertEntry(
-        root,
+        sqliteTargetFor(store),
         prepareSqliteEntry({
           ...entry,
           pinned: true,
@@ -2157,7 +2284,7 @@ function cmdPin(root, args, enable) {
       warn(`当前核心铁律已达 ${pinnedCount} 条（建议不超过 ${MAX_RECOMMENDED_PINNED} 条），请定期精简`)
     }
     ok(`已置顶为核心铁律：${entry.id}`)
-    if (!isSqliteStorage(root)) rebuildIndex(root)
+    if (!isSqliteStorage(store)) rebuildIndex(store)
   } else {
     if (!entry.pinned) {
       ok(`${entry.id} 未置顶，无需取消`)
@@ -2165,9 +2292,9 @@ function cmdPin(root, args, enable) {
     }
     const date = today()
     const logLine = `${date}: 取消核心铁律（unpin）`
-    if (isSqliteStorage(root)) {
+    if (isSqliteStorage(store)) {
       sqliteUpsertEntry(
-        root,
+        sqliteTargetFor(store),
         prepareSqliteEntry({
           ...entry,
           pinned: false,
@@ -2181,17 +2308,18 @@ function cmdPin(root, args, enable) {
       writeAtomic(entry.file, next)
     }
     ok(`已取消核心铁律：${entry.id}`)
-    if (!isSqliteStorage(root)) rebuildIndex(root)
+    if (!isSqliteStorage(store)) rebuildIndex(store)
   }
 }
 
 function cmdSupersede(root, args) {
+  const store = resolveStoreContext(root)
   const oldId = args._[0]
   const byId = args.by
   if (!oldId) die("缺少旧记忆 ID，例如：supersede <old-id> --by <new-id>")
   if (!byId || byId === true) die("缺少 --by <新记忆 id>")
 
-  const entries = readEntries(root)
+  const entries = readEntries(store)
   const oldEntry = findEntryById(entries, oldId)
   if (!oldEntry) die(`未找到旧记忆：${oldId}`)
   const newEntry = findEntryById(entries, byId)
@@ -2213,8 +2341,8 @@ function cmdSupersede(root, args) {
   const oldNote = `${date}: 标记为 superseded，由 ${newEntry.id} 替代${reason ? `（${reason}）` : ""}`
   const newNote = `${date}: 替代旧记忆 ${oldEntry.id}${reason ? `（${reason}）` : ""}`
 
-  if (isSqliteStorage(root)) {
-    sqliteUpsertMany(root, [
+  if (isSqliteStorage(store)) {
+    sqliteUpsertMany(sqliteTargetFor(store), [
       prepareSqliteEntry({
         ...oldEntry,
         status: "superseded",
@@ -2247,13 +2375,14 @@ function cmdSupersede(root, args) {
   writeAtomic(newEntry.file, updatedNew)
 
   ok(`已将 ${oldEntry.id} 标记为 superseded，指向 ${newEntry.id}`)
-  rebuildIndex(root)
+  rebuildIndex(store)
 }
 
 function cmdStale(root, args) {
+  const store = resolveStoreContext(root)
   const targetId = args._[0]
   if (!targetId) die("缺少记忆 ID，例如：stale <id> --reason \"源码已重构\"")
-  const entries = readEntries(root)
+  const entries = readEntries(store)
   const entry = findEntryById(entries, targetId)
   if (!entry) die(`未找到记忆：${targetId}`)
 
@@ -2261,9 +2390,9 @@ function cmdStale(root, args) {
   const reason = args.reason && args.reason !== true ? String(args.reason).trim() : ""
   const note = `${date}: 标记为 stale${reason ? `（${reason}）` : ""}`
 
-  if (isSqliteStorage(root)) {
+  if (isSqliteStorage(store)) {
     sqliteUpsertEntry(
-      root,
+      sqliteTargetFor(store),
       prepareSqliteEntry({
         ...entry,
         status: "stale",
@@ -2285,24 +2414,25 @@ function cmdStale(root, args) {
   writeAtomic(entry.file, next)
 
   ok(`已将 ${entry.id} 标记为 stale`)
-  rebuildIndex(root)
+  rebuildIndex(store)
 }
 
 function cmdTouch(root, args) {
+  const store = resolveStoreContext(root)
   const targetId = args._[0]
   if (!targetId) die("缺少记忆 ID，例如：touch <id> [--note \"复核有效\"]")
-  const entries = readEntries(root)
+  const entries = readEntries(store)
   const entry = findEntryById(entries, targetId)
   if (!entry) die(`未找到记忆：${targetId}`)
 
   const date = today()
   const noteText = args.note && args.note !== true ? String(args.note).trim() : "复核仍有效"
-  const commit = getGitHeadShort(root)
+  const commit = getGitHeadShort(store.projectRoot)
   const logLine = `${date}: ${noteText}${args.activate ? "（恢复为 active）" : ""}`
 
-  if (isSqliteStorage(root)) {
+  if (isSqliteStorage(store)) {
     sqliteUpsertEntry(
-      root,
+      sqliteTargetFor(store),
       prepareSqliteEntry({
         ...entry,
         updated: date,
@@ -2326,20 +2456,21 @@ function cmdTouch(root, args) {
   writeAtomic(entry.file, next)
 
   ok(`已刷新 ${entry.id} 的复核日期（${date}${commit ? ` · commit ${commit}` : ""}）`)
-  rebuildIndex(root)
+  rebuildIndex(store)
 }
 
 export function checkMemory(root, options = {}) {
-  const { noGit = false, nodeVersion = process.versions.node } = options
-  const dir = memoryDir(root)
+  const { noGit = false, nodeVersion = process.versions.node, env } = options
+  const store = resolveStoreContext(root, { env })
+  const dir = store.storeDir
   const errors = []
   const warnings = []
 
-  if (!fs.existsSync(dir)) {
-    return { entries: [], errors, warnings, empty: true, driftedCount: 0 }
+  if (store.scope === "none" || !dir || !fs.existsSync(dir)) {
+    return { entries: [], errors, warnings, empty: true, driftedCount: 0, scope: store.scope }
   }
 
-  const cfgResult = loadConfig(root)
+  const cfgResult = loadConfig(store)
   const config = cfgResult.config
   if (cfgResult.errors.length) errors.push(...cfgResult.errors)
 
@@ -2349,11 +2480,21 @@ export function checkMemory(root, options = {}) {
     } catch (err) {
       errors.push(err.message)
     }
-    return { entries: [], errors, warnings, empty: false, driftedCount: 0, storage: config.storage }
+    return {
+      entries: [],
+      errors,
+      warnings,
+      empty: false,
+      driftedCount: 0,
+      storage: config.storage,
+      scope: store.scope,
+      uuid: store.uuid,
+      storeDir: store.storeDir,
+    }
   }
 
-  const entries = readEntries(root)
-  const archivedIds = new Set(readArchivedEntries(root).map((entry) => entry.id))
+  const entries = readEntries(store)
+  const archivedIds = new Set(readArchivedEntries(store).map((entry) => entry.id))
   const ids = new Map()
 
   for (const entry of entries) {
@@ -2469,9 +2610,10 @@ export function checkMemory(root, options = {}) {
       if (!source) continue
       if (/^(?:https?:\/\/|mailto:|#)/i.test(source)) continue
       if (/[*?[\]{}]/.test(source)) continue
-      const target = path.isAbsolute(source) ? source : path.resolve(root, source)
+      const target = path.isAbsolute(source) ? source : path.resolve(store.projectRoot, source)
       if (!fs.existsSync(target)) {
-        warnings.push(`${entry.name}：来源不存在或已移动 -> ${source}`)
+        const suffix = store.scope === "global" ? "（全局多工作树模式下可能位于其他分支）" : ""
+        warnings.push(`${entry.name}：来源不存在或已移动 -> ${source}${suffix}`)
       }
     }
 
@@ -2483,7 +2625,7 @@ export function checkMemory(root, options = {}) {
     }
 
     if (!noGit && entry.status === "active" && entry.verified_commit) {
-      const drift = checkSourceDrift(root, entry, config)
+      const drift = checkSourceDrift(store.projectRoot, entry, config)
       if (drift.drifted) {
         driftedCount += 1
         warnings.push(
@@ -2494,7 +2636,8 @@ export function checkMemory(root, options = {}) {
   }
 
   if (config.storage === "sqlite") {
-    for (const mdEntry of readMarkdownEntries(root)) {
+    const target = sqliteTargetFor(store)
+    for (const mdEntry of readMarkdownEntries(store)) {
       const inDb =
         ids.has(mdEntry.id) ||
         archivedIds.has(mdEntry.id) ||
@@ -2502,29 +2645,32 @@ export function checkMemory(root, options = {}) {
         archivedIds.has(mdEntry.base)
       if (!inDb) {
         errors.push(
-          `SQLite 模式下发现未入库的 .md 文件：${rel(root, mdEntry.file)}（若为误手写请改用 uni-memory new --body 写入 ${rel(root, sqliteDbPath(root))} 后删除；若为迁移废弃备份请直接删除或运行 uni-memory clean）`,
+          `SQLite 模式下发现未入库的 .md 文件：${formatStorePath(store, mdEntry.file)}（若为误手写请改用 uni-memory new --body 写入 ${formatStorePath(store, sqliteDbPath(target))} 后删除；若为迁移废弃备份请直接删除或运行 uni-memory clean）`,
         )
       }
     }
   } else {
-    const file = indexPath(root)
+    const file = path.join(dir, INDEX_NAME)
     if (!fs.existsSync(file)) {
       if (entries.length > 0) {
         errors.push("INDEX.md 不存在，请运行 index")
       }
     } else {
       const indexText = fs.readFileSync(file, "utf8")
-      if (indexText.trimEnd() !== buildIndex(entries, root, config).trimEnd()) {
+      if (indexText.trimEnd() !== buildIndex(entries, store.projectRoot, config, { scope: store.scope }).trimEnd()) {
         errors.push("INDEX.md 内容与记忆文件不一致，请运行 index")
       }
     }
 
     const historyEntries = entries.filter((e) => e.status === "stale" || e.status === "superseded")
-    const hFile = historyPath(root)
+    const hFile = path.join(dir, HISTORY_NAME)
     if (historyEntries.length > 0) {
       if (!fs.existsSync(hFile)) {
         errors.push("HISTORY.md 不存在，请运行 index")
-      } else if (fs.readFileSync(hFile, "utf8").trimEnd() !== buildHistory(entries, root).trimEnd()) {
+      } else if (
+        fs.readFileSync(hFile, "utf8").trimEnd() !==
+        buildHistory(entries, store.projectRoot, { scope: store.scope }).trimEnd()
+      ) {
         errors.push("HISTORY.md 内容与历史记忆不一致，请运行 index")
       }
     } else if (fs.existsSync(hFile)) {
@@ -2532,7 +2678,17 @@ export function checkMemory(root, options = {}) {
     }
   }
 
-  return { entries, errors, warnings, empty: false, driftedCount, storage: config.storage }
+  return {
+    entries,
+    errors,
+    warnings,
+    empty: false,
+    driftedCount,
+    storage: config.storage,
+    scope: store.scope,
+    uuid: store.uuid,
+    storeDir: store.storeDir,
+  }
 }
 
 function getGitStagedFiles(root) {
@@ -2549,22 +2705,34 @@ function getGitStagedFiles(root) {
 }
 
 function cmdCheck(root, args) {
-  const sqliteMode = isSqliteStorage(root)
-  if (args.staged && !sqliteMode) {
-    const staged = getGitStagedFiles(root)
-    const touchedMemory = staged.filter((item) => item.startsWith("docs/memory/"))
-    if (!touchedMemory.length) {
-      ok("暂存区未改动 docs/memory/，跳过检查")
+  const store = resolveStoreContext(root)
+  const sqliteMode = store.scope !== "none" && isSqliteStorage(store)
+  if (args.staged) {
+    if (store.scope === "global") {
+      ok("当前使用全局记忆存储，暂存区无 docs/memory/ 改动，跳过检查")
       return
+    }
+    if (!sqliteMode) {
+      const staged = getGitStagedFiles(store.projectRoot)
+      const touchedMemory = staged.filter((item) => item.startsWith("docs/memory/"))
+      if (!touchedMemory.length) {
+        ok("暂存区未改动 docs/memory/，跳过检查")
+        return
+      }
     }
   }
 
-  const result = checkMemory(root, { noGit: Boolean(args["no-git"] || args.staged) })
-  if (result.empty) {
-    ok("docs/memory 不存在，暂无记忆可检查")
+  if (store.scope === "none") {
+    ok("当前项目未初始化记忆存储，暂无记忆可检查")
     return
   }
-  if (!sqliteMode && !fs.existsSync(indexPath(root)) && result.entries.length === 0 && result.errors.length === 0) {
+
+  const result = checkMemory(store, { noGit: Boolean(args["no-git"] || args.staged) })
+  if (result.empty) {
+    ok("当前项目未初始化记忆存储，暂无记忆可检查")
+    return
+  }
+  if (!sqliteMode && !fs.existsSync(path.join(store.storeDir, INDEX_NAME)) && result.entries.length === 0 && result.errors.length === 0) {
     ok("暂无记忆，INDEX.md 尚未创建")
     return
   }
@@ -2592,9 +2760,19 @@ function cmdSearch(root, args) {
   const query = args._.join(" ").trim() || (args.query && args.query !== true ? String(args.query) : "")
   if (!query) die("缺少搜索关键词，例如：search \"auth token\"")
 
+  const store = resolveStoreContext(root)
+  if (store.scope === "none") {
+    if (args.json) {
+      console.log(JSON.stringify({ initialized: false, scope: "none", query, total: 0, items: [] }, null, 2))
+    } else {
+      console.log("当前项目未初始化 uni-memory，已跳过搜索。")
+    }
+    return
+  }
+
   const limit = Number(args.limit ?? 10)
   const maxChars = args["max-chars"] ? Number(args["max-chars"]) : 0
-  const result = searchEntries(root, query, {
+  const result = searchEntries(store, query, {
     limit,
     type: args.type && args.type !== true ? String(args.type) : "",
     scope: args.scope && args.scope !== true ? String(args.scope) : "",
@@ -2621,7 +2799,7 @@ function cmdSearch(root, args) {
         updated: entry.updated,
         tags: entry.tags,
         sources: entry.sources,
-        file: rel(root, entry.file),
+        file: formatStorePath(store, entry.file),
         conclusion: entry.conclusion,
         snippet: line,
         score,
@@ -2647,7 +2825,7 @@ function cmdSearch(root, args) {
     const statusMark = entry.status !== "active" ? ` · status:${entry.status}` : ""
     const itemLines = [
       `${i + 1}. ${pinMark}[${entry.type}/${entry.confidence}] ${entry.title}`,
-      `   ${rel(root, entry.file)} · updated ${entry.updated || "—"}${statusMark}${tags}`,
+      `   ${formatStorePath(store, entry.file)} · updated ${entry.updated || "—"}${statusMark}${tags}`,
     ]
     if (args.brief) {
       if (entry.conclusion) itemLines.push(`   结论：${entry.conclusion}`)
@@ -2674,14 +2852,30 @@ function cmdSearch(root, args) {
 }
 
 function cmdContext(root, args) {
-  const { config } = loadConfig(root)
+  const store = resolveStoreContext(root)
+  if (store.scope === "none") {
+    if (args.json) {
+      console.log(
+        JSON.stringify(
+          { initialized: false, scope: "none", targets: [], totalMatched: 0, truncated: false, items: [] },
+          null,
+          2,
+        ),
+      )
+    } else {
+      console.log("当前项目未初始化 uni-memory，已跳过上下文检索。")
+    }
+    return
+  }
+
+  const { config } = loadConfig(store)
   const limit = args.limit !== undefined ? Number(args.limit) : config.maxRecallItems
   const maxChars = args["max-chars"] !== undefined ? Number(args["max-chars"]) : config.maxRecallChars
   const paths = [...args._]
   if (args.files && args.files !== true) {
     paths.push(...splitList(args.files))
   }
-  const result = contextEntries(root, paths, {
+  const result = contextEntries(store, paths, {
     gitDiff: Boolean(args["git-diff"]),
     limit,
     maxChars,
@@ -2700,7 +2894,7 @@ function cmdContext(root, args) {
             type: entry.type,
             confidence: entry.confidence,
             pinned: entry.pinned,
-            file: rel(root, entry.file),
+            file: formatStorePath(store, entry.file),
             sources: entry.sources,
             conclusion: entry.conclusion,
             boundary: entry.boundary,
@@ -2724,19 +2918,24 @@ function cmdContext(root, args) {
     `命中 ${result.items.length} 条相关生效记忆${result.truncated ? `（共 ${result.totalMatched} 条，已按预算裁剪）` : ""}：`,
   )
   for (const item of result.items) {
-    console.log(formatContextItemText(root, item))
+    console.log(formatContextItemText(store, item))
   }
 }
 
 // ---------- 生命周期归档清理（gc） ----------
 
 export function gcEntries(root, options = {}) {
-  const { config } = loadConfig(root)
+  const store = resolveStoreContext(root, { env: options.env })
+  const { config } = loadConfig(store)
   const supersededDays = Number.isFinite(options.supersededDays) ? options.supersededDays : 90
   const staleDays = Number.isFinite(options.staleDays) ? options.staleDays : config.staleDays
   const write = Boolean(options.write)
 
-  const entries = readEntries(root)
+  if (store.scope === "none") {
+    return { write, supersededDays, staleDays, candidates: [] }
+  }
+
+  const entries = readEntries(store)
   const candidates = []
   const sqliteMode = config.storage === "sqlite"
 
@@ -2762,7 +2961,7 @@ export function gcEntries(root, options = {}) {
       })
       continue
     }
-    const destDir = path.join(memoryDir(root), ARCHIVE_DIR, month)
+    const destDir = path.join(store.storeDir, ARCHIVE_DIR, month)
     let dest = path.join(destDir, entry.name)
     let suffix = 2
     while (fs.existsSync(dest)) {
@@ -2774,8 +2973,8 @@ export function gcEntries(root, options = {}) {
       age,
       threshold,
       archiveMonth: month,
-      from: rel(root, entry.file),
-      to: rel(root, dest),
+      from: formatStorePath(store, entry.file),
+      to: formatStorePath(store, dest),
       dest,
     })
   }
@@ -2783,7 +2982,7 @@ export function gcEntries(root, options = {}) {
   if (write && candidates.length) {
     if (sqliteMode) {
       sqliteArchiveEntries(
-        root,
+        sqliteTargetFor(store),
         candidates.map((item) => ({ id: item.entry.id, archiveMonth: item.archiveMonth })),
       )
     } else {
@@ -2792,7 +2991,7 @@ export function gcEntries(root, options = {}) {
         writeAtomic(item.dest, item.entry.text)
         fs.unlinkSync(item.entry.file)
       }
-      rebuildIndex(root, true)
+      rebuildIndex(store, true)
     }
   }
 
@@ -2853,10 +3052,11 @@ function cmdGc(root, args) {
 // ---------- 健康度体检（stats） ----------
 
 export function collectStats(root, options = {}) {
-  const { noGit = false } = options
-  const { config, exists: hasConfig } = loadConfig(root)
-  const entries = readEntries(root)
-  const archived = readArchivedEntries(root)
+  const { noGit = false, env } = options
+  const store = resolveStoreContext(root, { env })
+  const { config, exists: hasConfig } = loadConfig(store)
+  const entries = readEntries(store)
+  const archived = readArchivedEntries(store)
 
   const byStatus = {}
   const byType = {}
@@ -2877,7 +3077,7 @@ export function collectStats(root, options = {}) {
     for (const rawSource of entry.sources) {
       const source = normalizeSource(rawSource)
       if (!source || /^(?:https?:\/\/|mailto:|#)/i.test(source) || /[*?[\]{}]/.test(source)) continue
-      const target = path.isAbsolute(source) ? source : path.resolve(root, source)
+      const target = path.isAbsolute(source) ? source : path.resolve(store.projectRoot, source)
       if (!fs.existsSync(target)) {
         missingSourcesCount += 1
         break
@@ -2890,15 +3090,15 @@ export function collectStats(root, options = {}) {
     }
 
     if (!noGit && entry.status === "active" && entry.verified_commit) {
-      if (checkSourceDrift(root, entry, config).drifted) driftedCount += 1
+      if (checkSourceDrift(store.projectRoot, entry, config).drifted) driftedCount += 1
     }
   }
 
   const sqliteMode = config.storage === "sqlite"
-  const idxFile = indexPath(root)
-  const indexChars = !sqliteMode && fs.existsSync(idxFile) ? fs.readFileSync(idxFile, "utf8").length : 0
+  const idxFile = store.storeDir ? path.join(store.storeDir, INDEX_NAME) : ""
+  const indexChars = !sqliteMode && idxFile && fs.existsSync(idxFile) ? fs.readFileSync(idxFile, "utf8").length : 0
   const indexEstimatedTokens = Math.ceil(indexChars / 2.5)
-  const dbBytes = sqliteMode ? sqliteDbSizeBytes(root) : 0
+  const dbBytes = sqliteMode && store.scope !== "none" ? sqliteDbSizeBytes(sqliteTargetFor(store)) : 0
   const pinnedCount = entries.filter((e) => e.pinned && e.status === "active").length
   const draftCount = entries.filter((e) => e.status === "draft").length
 
@@ -2907,6 +3107,9 @@ export function collectStats(root, options = {}) {
   const singletonTagsCount = sortedTags.filter(([, count]) => count === 1).length
 
   return {
+    scope: store.scope,
+    uuid: store.uuid,
+    storeDir: store.storeDir,
     storage: config.storage,
     total: entries.length,
     archivedCount: archived.length,
@@ -2943,6 +3146,13 @@ function cmdStats(root, args) {
       .join(" · ") || "—"
 
   console.log(`uni-memory 健康度报告`)
+  const scopeLabel =
+    s.scope === "global"
+      ? `global（${s.uuid} -> ${s.storeDir}）`
+      : s.scope === "project"
+        ? "project（docs/memory/）"
+        : "none（未初始化）"
+  console.log(`- 存储作用域：${scopeLabel}`)
   console.log(`- 存储后端：${s.storage}${s.storage === "sqlite" ? `（${s.dbBytes} 字节）` : ""}`)
   console.log(`- 记忆总数：${s.total}（归档 ${s.archivedCount} · 核心铁律 ${s.pinnedCount} · 待审草稿 ${s.draftCount}）`)
   console.log(`- 策略配置：writeMode=${s.writeMode} · recallMode=${s.recallMode}${s.hasConfig ? "（config.json）" : "（默认）"}`)
@@ -2962,7 +3172,7 @@ function cmdStats(root, args) {
 }
 
 export function ensureSqliteGitignore(root) {
-  const dir = memoryDir(root)
+  const dir = projectMemoryDir(root)
   const file = path.join(dir, ".gitignore")
   const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n") : ""
   const lines = existing.split("\n").map((l) => l.trim())
@@ -2976,9 +3186,9 @@ export function ensureSqliteGitignore(root) {
   return { changed: true, path: file }
 }
 
-export function updateProjectConfig(root, patch) {
-  const dir = memoryDir(root)
-  const file = configPath(root)
+export function updateProjectConfig(root, patch, options = {}) {
+  const dir = options.storeDir || memoryDir(root, options)
+  const file = path.join(dir, CONFIG_NAME)
   let current = {}
   if (fs.existsSync(file)) {
     const raw = fs.readFileSync(file, "utf8")
@@ -2994,157 +3204,543 @@ export function updateProjectConfig(root, patch) {
   return next
 }
 
-export function migrateStorage(
-  root,
-  { to, force = false, clean = false, trackDb = false, nodeVersion = process.versions.node } = {},
-) {
-  const target = String(to || "").trim().toLowerCase()
-  if (!STORAGE_MODES.has(target)) {
-    throw new Error(`--to 必须是：${[...STORAGE_MODES].join(" | ")}`)
-  }
-  const dir = memoryDir(root)
-  if (!fs.existsSync(dir)) {
-    throw new Error(`未找到项目记忆目录：${dir}，请先运行 uni-memory init`)
-  }
+const RM_RETRY_OPTS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }
 
-  const cfgRes = loadConfig(root)
-  if (cfgRes.errors.length) {
-    throw new Error(`config.json 存在错误：${cfgRes.errors.join("；")}`)
-  }
-  const current = cfgRes.config.storage
-  if (current === target) {
-    throw new Error(
-      `当前项目已处于 ${target} 存储模式，无需迁移${clean ? "（如需清理迁移后残留的旧后端文件，请运行 uni-memory clean）" : ""}`,
-    )
-  }
-
-  if (target === "sqlite") {
-    assertSqliteSupported(nodeVersion)
-    const dbFile = sqliteDbPath(root)
-    if (fs.existsSync(dbFile) && !force) {
-      throw new Error(`目标数据库已存在（${rel(root, dbFile)}），如需覆盖请传 --force`)
-    }
-
-    const activeEntries = readMarkdownEntries(root)
-    const archivedEntries = readMarkdownArchivedEntries(root)
-    const allEntries = [...activeEntries, ...archivedEntries]
-    const seen = new Set()
-    for (const entry of allEntries) {
-      if (seen.has(entry.id)) {
-        throw new Error(`发现重复记忆 ID "${entry.id}"，请先修复后再迁移`)
+function moveDirDirect(src, dest) {
+  let lastError = null
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      fs.renameSync(src, dest)
+      return { method: "rename", dest }
+    } catch (error) {
+      lastError = error
+      if (error && error.code === "EXDEV") break
+      if (error && (error.code === "EPERM" || error.code === "EACCES" || error.code === "EBUSY")) {
+        syncSleepMs(30 * (attempt + 1))
+        continue
       }
-      seen.add(entry.id)
-    }
-
-    if (allEntries.length > 0) {
-      sqliteUpsertMany(root, allEntries.map(prepareSqliteEntry), { replace: true })
-    } else {
-      initSqliteDb(root, { nodeVersion })
-    }
-
-    updateProjectConfig(root, { storage: "sqlite" })
-    const gitignoreRes = trackDb ? { changed: false, path: path.join(dir, ".gitignore") } : ensureSqliteGitignore(root)
-
-    const cleaned = clean ? cleanUnusedStorage(root, { dryRun: false, force: true }).removed.length : 0
-
-    return {
-      from: "markdown",
-      to: "sqlite",
-      activeCount: activeEntries.length,
-      archivedCount: archivedEntries.length,
-      gitignoreUpdated: gitignoreRes.changed,
-      cleaned,
+      throw error
     }
   }
 
-  // sqlite -> markdown
-  assertSqliteSupported(nodeVersion)
-  const activeEntries = sqliteListEntries(root, { archived: false })
-  const archivedEntries = sqliteListEntries(root, { archived: true })
+  if (
+    lastError &&
+    (lastError.code === "EXDEV" ||
+      lastError.code === "EPERM" ||
+      lastError.code === "EACCES" ||
+      lastError.code === "EBUSY")
+  ) {
+    fs.cpSync(src, dest, { recursive: true, force: true })
+    if (!fs.existsSync(dest)) {
+      throw new Error(`跨设备复制目录失败，目标目录不存在：${dest}`)
+    }
+    fs.rmSync(src, RM_RETRY_OPTS)
+    return { method: "copy-delete", dest }
+  }
+  throw lastError
+}
 
-  const plan = []
-  for (const entry of activeEntries) {
-    plan.push({
-      entry,
-      dest: path.join(dir, `${entry.id}.md`),
+export function moveDirectorySafe(srcDir, destDir) {
+  const src = path.resolve(srcDir)
+  const dest = path.resolve(destDir)
+  fs.mkdirSync(path.dirname(dest), { recursive: true })
+
+  if (!fs.existsSync(dest)) {
+    return moveDirDirect(src, dest)
+  }
+
+  // 两阶段安全交换：先将旧目标移至同级隐藏备份，新目录落位成功后再删除旧备份；失败时尽力恢复旧目标
+  const oldBackup = path.join(
+    path.dirname(dest),
+    `.${path.basename(dest)}.old-${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
+  )
+  moveDirDirect(dest, oldBackup)
+  try {
+    const res = moveDirDirect(src, dest)
+    fs.rmSync(oldBackup, RM_RETRY_OPTS)
+    return res
+  } catch (error) {
+    if (!fs.existsSync(dest) && fs.existsSync(oldBackup)) {
+      try {
+        moveDirDirect(oldBackup, dest)
+      } catch {
+        // 恢复失败时保留 oldBackup，不覆盖原始异常
+      }
+    }
+    throw error
+  }
+}
+
+function getGitTrackedMemoryFiles(projectRoot) {
+  try {
+    const out = execFileSync("git", ["ls-files", "docs/memory"], {
+      cwd: projectRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
     })
+    return out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+function extractPortableConfig(store, targetStorage) {
+  const file = store.storeDir ? path.join(store.storeDir, CONFIG_NAME) : ""
+  const portableKeys = new Set(Object.keys(DEFAULT_CONFIG))
+  const out = {}
+  if (file && fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"))
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (portableKeys.has(k)) out[k] = v
+        }
+      }
+    } catch {
+      // ignore invalid config; validated earlier
+    }
+  }
+  out.storage = targetStorage
+  return out
+}
+
+function renderRulesDocForMigrate() {
+  const tpl = fs.readFileSync(path.join(ASSETS_DIR, "RULES.md"), "utf8")
+  return tpl.replaceAll("{{VERSION}}", readPackageVersion())
+}
+
+function writeEntriesToStore(targetStore, format, activeEntries, archivedEntries, { nodeVersion, trackDb = false } = {}) {
+  const dir = targetStore.storeDir
+  fs.mkdirSync(dir, { recursive: true })
+  const allEntries = [...activeEntries, ...archivedEntries]
+
+  if (format === "sqlite") {
+    const sqlTarget = sqliteTargetFor(targetStore)
+    if (allEntries.length > 0) {
+      sqliteUpsertMany(sqlTarget, allEntries.map(prepareSqliteEntry), { replace: true })
+    } else {
+      initSqliteDb(sqlTarget, { nodeVersion })
+    }
+    const gitignoreRes =
+      targetStore.scope === "project" && !trackDb
+        ? ensureSqliteGitignore(targetStore.projectRoot)
+        : { changed: false, path: path.join(dir, ".gitignore") }
+    return { gitignoreUpdated: gitignoreRes.changed }
+  }
+
+  for (const entry of activeEntries) {
+    const dest = path.join(dir, `${entry.id}.md`)
+    writeAtomic(dest, renderMarkdownEntry(entry))
   }
   for (const entry of archivedEntries) {
     const sub = entry.archive_month || (entry.updated ? entry.updated.slice(0, 7) : "") || "legacy"
-    plan.push({
-      entry,
-      dest: path.join(dir, ARCHIVE_DIR, sub, `${entry.id}.md`),
-    })
+    const dest = path.join(dir, ARCHIVE_DIR, sub, `${entry.id}.md`)
+    fs.mkdirSync(path.dirname(dest), { recursive: true })
+    writeAtomic(dest, renderMarkdownEntry(entry))
+  }
+  rebuildIndex(targetStore, true)
+  return { gitignoreUpdated: false }
+}
+
+const MIGRATE_SCOPES = new Set(["project", "global"])
+
+export function migrateStorage(
+  root,
+  {
+    to,
+    scope,
+    force = false,
+    clean = false,
+    keepSource = false,
+    trackDb = false,
+    name,
+    nodeVersion = process.versions.node,
+    env,
+  } = {},
+) {
+  const rawTo = to !== undefined && to !== null && to !== "" ? String(to).trim().toLowerCase() : ""
+  const rawScope = scope !== undefined && scope !== null && scope !== "" ? String(scope).trim().toLowerCase() : ""
+  if (!rawTo && !rawScope) {
+    throw new Error("请指定迁移目标：--to <sqlite|markdown> 或 --scope <global|project>")
+  }
+  if (rawTo && !STORAGE_MODES.has(rawTo)) {
+    throw new Error(`--to 必须是：${[...STORAGE_MODES].join(" | ")}`)
+  }
+  if (rawScope && !MIGRATE_SCOPES.has(rawScope)) {
+    throw new Error(`--scope 必须是：${[...MIGRATE_SCOPES].join(" | ")}`)
   }
 
-  if (!force) {
-    const existingMd = readMarkdownEntries(root)
-    const conflicting = plan.filter((p) => fs.existsSync(p.dest))
-    if (existingMd.length > 0 || conflicting.length > 0) {
-      throw new Error("目标目录已存在 Markdown 记忆文件，如需覆盖请传 --force")
+  const store = resolveStoreContext(root, { env })
+  if (store.scope === "none" || !store.storeDir || !fs.existsSync(store.storeDir)) {
+    throw new Error("未找到已初始化的记忆存储目录，请先运行 uni-memory init")
+  }
+
+  const cfgRes = loadConfig(store)
+  if (cfgRes.errors.length) {
+    throw new Error(`config.json 存在错误：${cfgRes.errors.join("；")}`)
+  }
+
+  const currentScope = store.scope
+  const currentFormat = cfgRes.config.storage
+  const targetScope = rawScope || currentScope
+  const targetFormat = rawTo || currentFormat
+
+  if (targetScope === currentScope && targetFormat === currentFormat) {
+    throw new Error(
+      `当前项目已处于 ${currentScope}/${currentFormat} 存储模式，无需迁移${clean ? "（如需清理迁移后残留的旧后端文件，请运行 uni-memory clean）" : ""}`,
+    )
+  }
+
+  if (currentFormat === "sqlite" || targetFormat === "sqlite") {
+    assertSqliteSupported(nodeVersion)
+  }
+
+  // ---------- 同作用域格式迁移 ----------
+  if (targetScope === currentScope) {
+    const dir = store.storeDir
+    const sqlTarget = sqliteTargetFor(store)
+
+    if (targetFormat === "sqlite") {
+      const dbFile = sqliteDbPath(sqlTarget)
+      if (fs.existsSync(dbFile) && !force) {
+        throw new Error(`目标数据库已存在（${formatStorePath(store, dbFile)}），如需覆盖请传 --force`)
+      }
+
+      const activeEntries = readMarkdownEntries(store)
+      const archivedEntries = readMarkdownArchivedEntries(store)
+      const allEntries = [...activeEntries, ...archivedEntries]
+      const seen = new Set()
+      for (const entry of allEntries) {
+        if (seen.has(entry.id)) {
+          throw new Error(`发现重复记忆 ID "${entry.id}"，请先修复后再迁移`)
+        }
+        seen.add(entry.id)
+      }
+
+      if (allEntries.length > 0) {
+        sqliteUpsertMany(sqlTarget, allEntries.map(prepareSqliteEntry), { replace: true })
+      } else {
+        initSqliteDb(sqlTarget, { nodeVersion })
+      }
+
+      updateProjectConfig(store, { storage: "sqlite" }, { storeDir: dir })
+      const gitignoreRes =
+        store.scope === "global" || trackDb
+          ? { changed: false, path: path.join(dir, ".gitignore") }
+          : ensureSqliteGitignore(store.projectRoot)
+
+      const cleaned = clean ? cleanUnusedStorage(store, { dryRun: false, force: true }).removed.length : 0
+
+      return {
+        scope: currentScope,
+        fromScope: currentScope,
+        toScope: targetScope,
+        from: "markdown",
+        to: "sqlite",
+        storeDir: dir,
+        uuid: store.uuid,
+        activeCount: activeEntries.length,
+        archivedCount: archivedEntries.length,
+        gitignoreUpdated: gitignoreRes.changed,
+        cleaned,
+      }
+    }
+
+    // sqlite -> markdown（同作用域）
+    const activeEntries = sqliteListEntries(sqlTarget, { archived: false })
+    const archivedEntries = sqliteListEntries(sqlTarget, { archived: true })
+
+    const plan = []
+    for (const entry of activeEntries) {
+      plan.push({
+        entry,
+        dest: path.join(dir, `${entry.id}.md`),
+      })
+    }
+    for (const entry of archivedEntries) {
+      const sub = entry.archive_month || (entry.updated ? entry.updated.slice(0, 7) : "") || "legacy"
+      plan.push({
+        entry,
+        dest: path.join(dir, ARCHIVE_DIR, sub, `${entry.id}.md`),
+      })
+    }
+
+    if (!force) {
+      const existingMd = readMarkdownEntries(store)
+      const conflicting = plan.filter((p) => fs.existsSync(p.dest))
+      if (existingMd.length > 0 || conflicting.length > 0) {
+        throw new Error("目标目录已存在 Markdown 记忆文件，如需覆盖请传 --force")
+      }
+    }
+
+    for (const item of plan) {
+      fs.mkdirSync(path.dirname(item.dest), { recursive: true })
+      writeAtomic(item.dest, renderMarkdownEntry(item.entry))
+    }
+
+    updateProjectConfig(store, { storage: "markdown" }, { storeDir: dir })
+    rebuildIndex(store, true)
+    const checkResult = checkMemory(store, { noGit: true, nodeVersion, env })
+
+    const cleaned = clean ? cleanUnusedStorage(store, { dryRun: false, force: true }).removed.length : 0
+
+    return {
+      scope: currentScope,
+      fromScope: currentScope,
+      toScope: targetScope,
+      from: "sqlite",
+      to: "markdown",
+      storeDir: dir,
+      uuid: store.uuid,
+      activeCount: activeEntries.length,
+      archivedCount: archivedEntries.length,
+      cleaned,
+      checkResult,
     }
   }
 
-  for (const item of plan) {
-    fs.mkdirSync(path.dirname(item.dest), { recursive: true })
-    writeAtomic(item.dest, renderMarkdownEntry(item.entry))
+  // ---------- 跨作用域迁移 ----------
+  const activeEntries = readEntries(store)
+  const archivedEntries = readArchivedEntries(store)
+  const seen = new Set()
+  for (const entry of [...activeEntries, ...archivedEntries]) {
+    if (seen.has(entry.id)) {
+      throw new Error(`发现重复记忆 ID "${entry.id}"，请先修复后再迁移`)
+    }
+    seen.add(entry.id)
   }
 
-  updateProjectConfig(root, { storage: "markdown" })
-  rebuildIndex(root, true)
-  const checkResult = checkMemory(root, { noGit: true })
+  const portableCfg = extractPortableConfig(store, targetFormat)
 
-  const cleaned = clean ? cleanUnusedStorage(root, { dryRun: false, force: true }).removed.length : 0
+  // project -> global
+  if (targetScope === "global") {
+    const existingGlobal = lookupGlobalMatch(store.projectRoot, { env, autoBind: false })
+    if (existingGlobal && !force) {
+      throw new Error(
+        `已存在匹配的全局记忆项目（UUID: ${existingGlobal.uuid}，名称: ${existingGlobal.meta?.name || "unnamed"}），如需覆盖请传 --force`,
+      )
+    }
+
+    const identity = getProjectIdentity(store.projectRoot)
+    const projectName = (name && String(name).trim()) || existingGlobal?.meta?.name || identity.defaultName
+    const targetUuid = existingGlobal && force ? existingGlobal.uuid : crypto.randomUUID()
+    const targetDir = globalProjectDir(targetUuid, env)
+    const stagingDir = path.join(
+      path.dirname(targetDir),
+      `.${path.basename(targetDir)}.migrate-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
+    )
+
+    let checkResult
+    try {
+      fs.mkdirSync(stagingDir, { recursive: true })
+      writeAtomic(path.join(stagingDir, CONFIG_NAME), `${JSON.stringify(portableCfg, null, 2)}\n`)
+      const stagingStore = {
+        scope: "global",
+        projectRoot: store.projectRoot,
+        storeDir: stagingDir,
+        uuid: targetUuid,
+        meta: null,
+        matchedBy: "uuid",
+        shadowedGlobal: null,
+      }
+      writeEntriesToStore(stagingStore, targetFormat, activeEntries, archivedEntries, { nodeVersion, trackDb })
+      checkResult = checkMemory(stagingStore, { noGit: true, nodeVersion, env })
+      if (checkResult.errors.length > 0) {
+        throw new Error(`迁移后校验失败，已中止并回滚：${checkResult.errors.join("；")}`)
+      }
+    } catch (error) {
+      fs.rmSync(stagingDir, RM_RETRY_OPTS)
+      throw error
+    }
+
+    // 校验通过：若覆盖已有全局目录且存在历史 backup-project-memory，先迁入 staging 保留
+    const prevBackupDir = path.join(targetDir, BACKUP_PROJECT_DIR_NAME)
+    if (existingGlobal && force && (keepSource || clean) && fs.existsSync(prevBackupDir)) {
+      fs.cpSync(prevBackupDir, path.join(stagingDir, BACKUP_PROJECT_DIR_NAME), { recursive: true, force: true })
+    }
+    moveDirectorySafe(stagingDir, targetDir)
+    const now = new Date().toISOString()
+    const baseMeta = existingGlobal?.meta || {}
+    saveProjectMetaAndSyncRegistry(
+      {
+        version: 1,
+        uuid: targetUuid,
+        name: projectName,
+        gitCommonDirs: [
+          ...(baseMeta.gitCommonDirs || []),
+          ...(identity.gitCommonDir ? [identity.gitCommonDir] : []),
+        ],
+        remoteUrls: [
+          ...(baseMeta.remoteUrls || []),
+          ...(identity.remoteUrl ? [identity.remoteUrl] : []),
+        ],
+        paths: [...(baseMeta.paths || []), identity.rootPath],
+        createdAt: baseMeta.createdAt || now,
+        updatedAt: now,
+      },
+      env,
+    )
+
+    const projMemDir = projectMemoryDir(store.projectRoot)
+    const hadGitTrackedFiles = getGitTrackedMemoryFiles(store.projectRoot).length > 0
+    let sourceAction = "backed-up"
+    let backupDir = null
+
+    if (keepSource) {
+      sourceAction = "kept"
+    } else if (clean) {
+      fs.rmSync(projMemDir, RM_RETRY_OPTS)
+      sourceAction = "deleted"
+    } else {
+      backupDir = path.join(targetDir, BACKUP_PROJECT_DIR_NAME)
+      moveDirectorySafe(projMemDir, backupDir)
+      sourceAction = "backed-up"
+    }
+
+    return {
+      scope: "global",
+      fromScope: "project",
+      toScope: "global",
+      from: currentFormat,
+      to: targetFormat,
+      uuid: targetUuid,
+      name: projectName,
+      storeDir: targetDir,
+      activeCount: activeEntries.length,
+      archivedCount: archivedEntries.length,
+      sourceAction,
+      backupDir,
+      hadGitTrackedFiles,
+      gitignoreUpdated: false,
+      cleaned: sourceAction === "deleted" ? 1 : 0,
+      checkResult,
+    }
+  }
+
+  // global -> project
+  const projMemDir = projectMemoryDir(store.projectRoot)
+  const docsDir = path.dirname(projMemDir)
+  const docsExisted = fs.existsSync(docsDir)
+  const existedBefore = fs.existsSync(projMemDir)
+  if (existedBefore && !force) {
+    throw new Error("目标项目已存在 docs/memory/ 目录，如需覆盖请传 --force")
+  }
+
+  const stagingProjDir = path.join(
+    docsDir,
+    `.${path.basename(projMemDir)}.migrate-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
+  )
+  let checkResult
+  let writeMeta
+  try {
+    fs.mkdirSync(stagingProjDir, { recursive: true })
+    writeAtomic(path.join(stagingProjDir, "RULES.md"), renderRulesDocForMigrate())
+    writeAtomic(path.join(stagingProjDir, CONFIG_NAME), `${JSON.stringify(portableCfg, null, 2)}\n`)
+    const stagingStore = {
+      scope: "project",
+      projectRoot: store.projectRoot,
+      storeDir: stagingProjDir,
+      uuid: null,
+      meta: null,
+      matchedBy: null,
+      shadowedGlobal: null,
+    }
+    writeMeta = writeEntriesToStore(stagingStore, targetFormat, activeEntries, archivedEntries, {
+      nodeVersion,
+      trackDb: true, // gitignore 在移入正式 docs/memory/ 后再写
+    })
+    checkResult = checkMemory(stagingStore, { noGit: true, nodeVersion, env })
+    if (checkResult.errors.length > 0) {
+      throw new Error(`迁移后校验失败，已中止并回滚：${checkResult.errors.join("；")}`)
+    }
+  } catch (error) {
+    fs.rmSync(stagingProjDir, RM_RETRY_OPTS)
+    if (!docsExisted && fs.existsSync(docsDir)) {
+      try {
+        if (fs.readdirSync(docsDir).length === 0) fs.rmdirSync(docsDir)
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+    throw error
+  }
+
+  moveDirectorySafe(stagingProjDir, projMemDir)
+  let gitignoreUpdated = writeMeta?.gitignoreUpdated || false
+  if (targetFormat === "sqlite" && !trackDb) {
+    gitignoreUpdated = ensureSqliteGitignore(store.projectRoot).changed
+  }
+
+  let sourceAction = "kept-backup"
+  let backupDir = store.storeDir
+  if (clean && store.uuid) {
+    fs.rmSync(store.storeDir, RM_RETRY_OPTS)
+    removeGlobalProjectFromRegistry(store.uuid, env)
+    sourceAction = "deleted"
+    backupDir = null
+  }
 
   return {
-    from: "sqlite",
-    to: "markdown",
+    scope: "project",
+    fromScope: "global",
+    toScope: "project",
+    from: currentFormat,
+    to: targetFormat,
+    uuid: store.uuid,
+    storeDir: projMemDir,
     activeCount: activeEntries.length,
     archivedCount: archivedEntries.length,
-    cleaned,
+    sourceAction,
+    backupDir,
+    gitignoreUpdated,
+    cleaned: sourceAction === "deleted" ? 1 : 0,
     checkResult,
   }
 }
 
-export function cleanUnusedStorage(root, { dryRun = false, force = false } = {}) {
-  const dir = memoryDir(root)
-  if (!fs.existsSync(dir)) {
-    throw new Error(`未找到项目记忆目录：${dir}，请先运行 uni-memory init`)
+export function cleanUnusedStorage(root, { dryRun = false, force = false, env } = {}) {
+  const store = resolveStoreContext(root, { env })
+  if (store.scope === "none" || !store.storeDir || !fs.existsSync(store.storeDir)) {
+    throw new Error("未找到已初始化的记忆存储目录，请先运行 uni-memory init")
   }
-  const cfgRes = loadConfig(root)
+  const dir = store.storeDir
+  const cfgRes = loadConfig(store)
   if (cfgRes.errors.length) {
     throw new Error(`config.json 存在错误：${cfgRes.errors.join("；")}`)
   }
   const storage = cfgRes.config.storage
   const targets = []
+  const sqlTarget = sqliteTargetFor(store)
+  const dbFile = sqliteDbPath(sqlTarget)
 
   if (storage === "sqlite") {
-    const dbFile = sqliteDbPath(root)
     if (!fs.existsSync(dbFile) && !force) {
-      throw new Error(`未找到 ${rel(root, dbFile)}，已拒绝清理旧 Markdown 文件以防数据丢失（如需强制执行请传 --force）`)
+      throw new Error(
+        `未找到 ${formatStorePath(store, dbFile)}，已拒绝清理旧 Markdown 文件以防数据丢失（如需强制执行请传 --force）`,
+      )
     }
-    for (const entry of readMarkdownEntries(root)) {
-      targets.push({ path: entry.file, relPath: rel(root, entry.file), kind: "file" })
+    for (const entry of readMarkdownEntries(store)) {
+      targets.push({ path: entry.file, relPath: formatStorePath(store, entry.file), kind: "file" })
     }
-    for (const genFile of [indexPath(root), historyPath(root)]) {
+    for (const genFile of [path.join(dir, INDEX_NAME), path.join(dir, HISTORY_NAME)]) {
       if (fs.existsSync(genFile)) {
-        targets.push({ path: genFile, relPath: rel(root, genFile), kind: "file" })
+        targets.push({ path: genFile, relPath: formatStorePath(store, genFile), kind: "file" })
       }
     }
     const archiveRoot = path.join(dir, ARCHIVE_DIR)
     if (fs.existsSync(archiveRoot)) {
-      targets.push({ path: archiveRoot, relPath: rel(root, archiveRoot), kind: "dir" })
+      targets.push({ path: archiveRoot, relPath: formatStorePath(store, archiveRoot), kind: "dir" })
     }
   } else {
     const dbFiles = ["", "-wal", "-shm"]
-      .map((suffix) => `${sqliteDbPath(root)}${suffix}`)
+      .map((suffix) => `${dbFile}${suffix}`)
       .filter((f) => fs.existsSync(f))
     if (dbFiles.length > 0 && !force) {
-      const hasMd = readMarkdownEntries(root).length > 0 || readMarkdownArchivedEntries(root).length > 0
+      const hasMd = readMarkdownEntries(store).length > 0 || readMarkdownArchivedEntries(store).length > 0
       const hasDbEntries =
-        fs.existsSync(sqliteDbPath(root)) &&
+        fs.existsSync(dbFile) &&
         supportsSqlite() &&
-        sqliteListEntries(root, { includeArchived: true }).length > 0
+        sqliteListEntries(sqlTarget, { includeArchived: true }).length > 0
       if (!hasMd && hasDbEntries) {
         throw new Error(
           "当前为 markdown 模式但尚无任何 .md 记忆，而 memory.db 中仍有数据；为防误删请先迁移或传 --force 强制清理",
@@ -3152,7 +3748,7 @@ export function cleanUnusedStorage(root, { dryRun = false, force = false } = {})
       }
     }
     for (const f of dbFiles) {
-      targets.push({ path: f, relPath: rel(root, f), kind: "file" })
+      targets.push({ path: f, relPath: formatStorePath(store, f), kind: "file" })
     }
   }
 
@@ -3170,6 +3766,7 @@ export function cleanUnusedStorage(root, { dryRun = false, force = false } = {})
   }
 
   return {
+    scope: store.scope,
     storage,
     dryRun,
     targets: targets.map((t) => t.relPath),
@@ -3209,16 +3806,24 @@ function cmdClean(root, args) {
 }
 
 function cmdMigrate(root, args) {
-  const target = args.to && args.to !== true ? String(args.to) : ""
-  if (!target) die("缺少目标后端，例如：migrate --to sqlite 或 migrate --to markdown")
+  if (args.to === true) die("选项 --to 缺少目标后端参数（sqlite | markdown）")
+  if (args.scope === true) die("选项 --scope 缺少作用域参数（global | project）")
+  const target = args.to ? String(args.to) : ""
+  const targetScope = args.scope ? String(args.scope) : ""
+  if (!target && !targetScope) {
+    die("缺少迁移目标，例如：migrate --to sqlite 或 migrate --scope global [--to sqlite]")
+  }
 
   let res
   try {
     res = migrateStorage(root, {
-      to: target,
+      to: target || undefined,
+      scope: targetScope || undefined,
       force: Boolean(args.force),
       clean: Boolean(args.clean),
+      keepSource: Boolean(args["keep-source"]),
       trackDb: Boolean(args["track-db"]),
+      name: args.name && args.name !== true ? String(args.name) : undefined,
     })
   } catch (err) {
     die(err.message || String(err))
@@ -3228,10 +3833,17 @@ function cmdMigrate(root, args) {
     console.log(
       JSON.stringify(
         {
+          fromScope: res.fromScope,
+          toScope: res.toScope,
           from: res.from,
           to: res.to,
+          uuid: res.uuid || null,
+          storeDir: res.storeDir || null,
           activeCount: res.activeCount,
           archivedCount: res.archivedCount,
+          sourceAction: res.sourceAction || null,
+          backupDir: res.backupDir || null,
+          hadGitTrackedFiles: Boolean(res.hadGitTrackedFiles),
           cleaned: res.cleaned,
           checkErrors: res.checkResult ? res.checkResult.errors : [],
         },
@@ -3242,28 +3854,404 @@ function cmdMigrate(root, args) {
     return
   }
 
-  ok(
-    `迁移完成（${res.from} -> ${res.to}）：活跃记忆 ${res.activeCount} 条，归档记忆 ${res.archivedCount} 条`,
-  )
-  if (res.to === "sqlite") {
-    if (!args["track-db"]) {
-      console.log(`ℹ 已确保 docs/memory/.gitignore 忽略 memory.db*`)
+  const label =
+    res.fromScope !== res.toScope
+      ? `${res.fromScope}/${res.from} -> ${res.toScope}/${res.to}`
+      : `${res.from} -> ${res.to}`
+  ok(`迁移完成（${label}）：活跃记忆 ${res.activeCount} 条，归档记忆 ${res.archivedCount} 条`)
+
+  if (res.fromScope !== res.toScope) {
+    if (res.toScope === "global") {
+      console.log(`ℹ 全局存储路径：${res.storeDir}（UUID: ${res.uuid}）`)
+      if (res.sourceAction === "backed-up" && res.backupDir) {
+        console.log(`ℹ 原 docs/memory/ 已移至备份目录：${res.backupDir}（全局存储已立即生效）`)
+      } else if (res.sourceAction === "kept") {
+        warn("已按 --keep-source 保留原 docs/memory/；注意项目级优先规则，移除 docs/memory/ 后全局存储才会生效")
+      } else if (res.sourceAction === "deleted") {
+        console.log("ℹ 已按 --clean 删除原 docs/memory/ 目录")
+      }
+      if (res.hadGitTrackedFiles && res.sourceAction !== "kept") {
+        warn("原 docs/memory/ 中包含 Git 追踪文件，请检查 git status 并提交删除改动")
+      }
+    } else {
+      console.log(`ℹ 项目级存储路径：${res.storeDir}（已生成 RULES.md 并剥离本机绑定路径）`)
+      if (res.to === "sqlite" && !args["track-db"]) {
+        console.log("ℹ 已确保 docs/memory/.gitignore 忽略 memory.db*")
+      }
+      if (res.sourceAction === "kept-backup" && res.backupDir) {
+        console.log(`ℹ 原全局存储已保留作为备份：${res.backupDir}（UUID: ${res.uuid}）`)
+      } else if (res.sourceAction === "deleted") {
+        console.log(`ℹ 已按 --clean 清理原全局存储目录并从 registry.json 注销（UUID: ${res.uuid}）`)
+      }
+    }
+  } else if (res.to === "sqlite") {
+    if (res.scope === "project" && !args["track-db"]) {
+      console.log("ℹ 已确保 docs/memory/.gitignore 忽略 memory.db*")
     }
     if (!args.clean) {
-      console.log(`ℹ 原有 Markdown 文件已保留作为备份；验证无误后可运行 uni-memory clean 清理。`)
+      console.log("ℹ 原有 Markdown 文件已保留作为备份；验证无误后可运行 uni-memory clean 清理。")
     }
   } else {
     if (res.checkResult && res.checkResult.errors.length > 0) {
       for (const err of res.checkResult.errors) warn(`导出校验错误：${err}`)
     }
     if (!args.clean) {
-      console.log(`ℹ 原有 memory.db 已保留作为备份；验证无误后可运行 uni-memory clean 清理。`)
+      console.log("ℹ 原有 memory.db 已保留作为备份；验证无误后可运行 uni-memory clean 清理。")
     }
   }
 
   for (const msg of formatProjectLegacyHookWarnings(detectLegacyHooks(root, { scope: "project" }), root)) {
     warn(msg)
   }
+}
+
+export function getMemoryStatus(root, { env, checkShadowedGlobal = true } = {}) {
+  // 快速探针路径：仅检查目录与 config.json，绝不加载 node:sqlite
+  const store = resolveMemoryStore(root, { env, autoBind: false, checkShadowedGlobal })
+  const initialized = store.scope !== "none"
+  const storage = initialized ? loadConfig(store).config.storage : null
+  const shadowedGlobal = store.shadowedGlobal
+    ? {
+        uuid: store.shadowedGlobal.uuid,
+        name: store.shadowedGlobal.meta?.name || "unnamed",
+        storeDir: store.shadowedGlobal.dir,
+      }
+    : null
+  return {
+    initialized,
+    scope: store.scope,
+    storage,
+    projectRoot: store.projectRoot,
+    storeDir: store.storeDir,
+    uuid: store.uuid,
+    name: store.meta?.name || null,
+    matchedBy: store.matchedBy,
+    shadowedGlobal,
+  }
+}
+
+export function listGlobalProjects({ env } = {}) {
+  const storeDir = getGlobalStoreDir(env)
+  const { registry } = readRegistry(env, { autoRebuild: true })
+  const items = []
+  for (const raw of Object.values(registry.projects || {})) {
+    const meta = normalizeProjectMeta(raw)
+    if (!meta) continue
+    const dir = globalProjectDir(meta.uuid, env)
+    if (!fs.existsSync(dir)) continue
+
+    const fakeStore = {
+      scope: "global",
+      projectRoot: dir,
+      storeDir: dir,
+      uuid: meta.uuid,
+      meta,
+      matchedBy: "uuid",
+      shadowedGlobal: null,
+    }
+    const { config } = loadConfig(fakeStore)
+    const storage = config.storage
+    let activeCount = 0
+    let archivedCount = 0
+    let countReadable = true
+
+    if (storage === "sqlite") {
+      const dbFile = sqliteDbPath(sqliteTargetFor(fakeStore))
+      if (fs.existsSync(dbFile)) {
+        if (supportsSqlite()) {
+          try {
+            activeCount = sqliteListEntries(sqliteTargetFor(fakeStore), { archived: false }).length
+            archivedCount = sqliteListEntries(sqliteTargetFor(fakeStore), { archived: true }).length
+          } catch {
+            countReadable = false
+          }
+        } else {
+          countReadable = false
+        }
+      }
+    } else {
+      activeCount = readMarkdownEntries(fakeStore).length
+      archivedCount = readMarkdownArchivedEntries(fakeStore).length
+    }
+
+    items.push({
+      uuid: meta.uuid,
+      name: meta.name,
+      storage,
+      dir,
+      activeCount: countReadable ? activeCount : null,
+      archivedCount: countReadable ? archivedCount : null,
+      totalCount: countReadable ? activeCount + archivedCount : null,
+      gitCommonDirs: meta.gitCommonDirs,
+      remoteUrls: meta.remoteUrls,
+      paths: meta.paths,
+      createdAt: meta.createdAt,
+      updatedAt: meta.updatedAt,
+    })
+  }
+
+  items.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")) || a.uuid.localeCompare(b.uuid))
+  return { storeDir, total: items.length, projects: items }
+}
+
+function collectPathsToUnbind(absRoot, identity, existing) {
+  const drop = new Set()
+  if (identity.rootPath) drop.add(identity.rootPath)
+  if (existing?.matchedPath) drop.add(existing.matchedPath)
+  if (identity.isGit) {
+    for (const wtPath of listGitWorktreePaths(absRoot)) {
+      drop.add(wtPath)
+    }
+  }
+  return drop
+}
+
+export function bindGlobalProject(root, prefix, { env, force = false } = {}) {
+  const cleanPrefix = String(prefix || "").trim()
+  if (!cleanPrefix) {
+    throw new Error("缺少全局项目 UUID 或前缀，例如：uni-memory bind <uuid-or-prefix>")
+  }
+
+  const { match, candidates } = findGlobalProjectByPrefix(cleanPrefix, env)
+  if (candidates.length === 0) {
+    throw new Error(`未找到匹配前缀 "${cleanPrefix}" 的全局项目（运行 uni-memory projects 查看可用列表）`)
+  }
+  if (candidates.length > 1) {
+    const lines = candidates.map((c) => `  - ${c.uuid} (${c.name})`).join("\n")
+    throw new Error(`前缀 "${cleanPrefix}" 匹配到多个全局项目，请提供更长的前缀：\n${lines}`)
+  }
+
+  const targetMeta = readProjectMeta(match.uuid, env) || match
+  const absRoot = path.resolve(root)
+  const projMemDir = projectMemoryDir(absRoot)
+  const hasProjectDir = fs.existsSync(projMemDir) && fs.statSync(projMemDir).isDirectory()
+  if (hasProjectDir && !force) {
+    throw new Error(
+      `当前项目已存在项目级存储（docs/memory/），项目级优先会遮蔽全局绑定。如需迁移请运行 uni-memory migrate --scope global；若确认仅添加全局绑定请传 --force`,
+    )
+  }
+
+  const identity = getProjectIdentity(absRoot)
+  const existing = lookupGlobalMatch(absRoot, { env, autoBind: false, identity })
+  if (existing && existing.uuid !== targetMeta.uuid) {
+    if (!force) {
+      throw new Error(
+        `当前项目已绑定到全局项目 ${existing.uuid}（${existing.meta?.name || "unnamed"}）。如需改绑请先运行 uni-memory unbind，或传 --force 强制重绑`,
+      )
+    }
+    // 强制重绑时清理旧项目中对当前仓库及所有关联 worktree 的绑定，避免双键冲突或旧 worktree 自动写回
+    const oldMeta = readProjectMeta(existing.uuid, env) || existing.meta
+    const dropPaths = collectPathsToUnbind(absRoot, identity, existing)
+    const cleanedOld = {
+      ...oldMeta,
+      gitCommonDirs: (oldMeta.gitCommonDirs || []).filter((d) => d !== identity.gitCommonDir),
+      remoteUrls: (oldMeta.remoteUrls || []).filter((u) => u !== identity.remoteUrl),
+      paths: (oldMeta.paths || []).filter((p) => !dropPaths.has(p)),
+    }
+    saveProjectMetaAndSyncRegistry(cleanedOld, env)
+  }
+
+  const nextMeta = {
+    ...targetMeta,
+    gitCommonDirs: [...(targetMeta.gitCommonDirs || []), ...(identity.gitCommonDir ? [identity.gitCommonDir] : [])],
+    remoteUrls: [...(targetMeta.remoteUrls || []), ...(identity.remoteUrl ? [identity.remoteUrl] : [])],
+    paths: [...(targetMeta.paths || []), identity.rootPath],
+  }
+  const saved = saveProjectMetaAndSyncRegistry(nextMeta, env)
+  return {
+    uuid: saved.uuid,
+    name: saved.name,
+    dir: globalProjectDir(saved.uuid, env),
+    meta: saved,
+    hasProjectDir,
+    replacedUuid: existing && existing.uuid !== saved.uuid ? existing.uuid : null,
+  }
+}
+
+export function unbindGlobalProject(root, { env } = {}) {
+  const absRoot = path.resolve(root)
+  const identity = getProjectIdentity(absRoot)
+  const existing = lookupGlobalMatch(absRoot, { env, autoBind: false, identity })
+  if (!existing) {
+    const hasProjectDir = fs.existsSync(projectMemoryDir(absRoot))
+    throw new Error(
+      hasProjectDir
+        ? "当前项目使用的是项目级 docs/memory/，未绑定全局记忆库"
+        : "当前目录未绑定任何全局记忆库",
+    )
+  }
+
+  const currentMeta = readProjectMeta(existing.uuid, env) || existing.meta
+  const dropPaths = collectPathsToUnbind(absRoot, identity, existing)
+  const nextMeta = {
+    ...currentMeta,
+    gitCommonDirs: (currentMeta.gitCommonDirs || []).filter((d) => d !== identity.gitCommonDir),
+    remoteUrls: (currentMeta.remoteUrls || []).filter((u) => u !== identity.remoteUrl),
+    paths: (currentMeta.paths || []).filter((p) => !dropPaths.has(p)),
+  }
+  const saved = saveProjectMetaAndSyncRegistry(nextMeta, env)
+  return {
+    uuid: saved.uuid,
+    name: saved.name,
+    dir: globalProjectDir(saved.uuid, env),
+    meta: saved,
+  }
+}
+
+function cmdStatus(root, args) {
+  const status = getMemoryStatus(root, { checkShadowedGlobal: !args.check })
+  if (args.json) {
+    console.log(JSON.stringify(status, null, 2))
+    if (args.check && !status.initialized) process.exit(1)
+    return
+  }
+
+  if (!status.initialized) {
+    if (args.check) {
+      console.log("uninitialized")
+      process.exit(1)
+    }
+    console.log("当前项目未初始化 uni-memory（scope: none）。")
+    console.log("运行 `uni-memory init`（项目级）或 `uni-memory init --scope global`（全局级）启用记忆。")
+    return
+  }
+
+  if (args.check) {
+    const label = status.scope === "global" ? `global:${status.storage}:${status.uuid}` : `project:${status.storage}`
+    console.log(label)
+    return
+  }
+
+  console.log("uni-memory 状态")
+  console.log(`- 生效作用域：${status.scope}`)
+  console.log(`- 存储后端：${status.storage}`)
+  if (status.uuid) {
+    console.log(`- 全局 UUID：${status.uuid}${status.name ? `（${status.name}）` : ""}`)
+  }
+  console.log(`- 存储路径：${status.storeDir}`)
+  if (status.matchedBy) {
+    console.log(`- 识别方式：${status.matchedBy}`)
+  }
+  if (status.shadowedGlobal) {
+    warn(
+      `检测到项目级 docs/memory/ 与全局记忆并存：当前优先使用项目级 docs/memory/，全局项目 ${status.shadowedGlobal.uuid}（${status.shadowedGlobal.name}）处于被遮蔽状态。`,
+    )
+  }
+}
+
+function cmdProjects(args) {
+  const result = listGlobalProjects()
+  if (args.json) {
+    console.log(JSON.stringify(result, null, 2))
+    return
+  }
+
+  if (!result.projects.length) {
+    console.log(`全局记忆目录（${result.storeDir}）下暂无项目。`)
+    return
+  }
+
+  console.log(`全局记忆项目共 ${result.total} 个（${result.storeDir}）：`)
+  for (const p of result.projects) {
+    const countLabel =
+      p.totalCount === null
+        ? "记忆数不可读（需 Node >= 22.5）"
+        : `记忆 ${p.activeCount} 条${p.archivedCount ? `（归档 ${p.archivedCount}）` : ""}`
+    console.log(`\n- ${p.uuid}  ${p.name}`)
+    console.log(`  后端：${p.storage} · ${countLabel} · 更新：${p.updatedAt || "—"}`)
+    if (p.remoteUrls.length) console.log(`  remote：${p.remoteUrls.join(", ")}`)
+    if (p.paths.length) console.log(`  路径：${p.paths.join(", ")}`)
+  }
+}
+
+function cmdBind(root, args) {
+  const prefix = args._[0]
+  if (!prefix) die("缺少全局项目 UUID 或前缀，例如：uni-memory bind <uuid-or-prefix> [--force]")
+  let res
+  try {
+    res = bindGlobalProject(root, prefix, { force: Boolean(args.force) })
+  } catch (err) {
+    die(err.message || String(err))
+  }
+  ok(`已绑定到全局项目：${res.uuid}（${res.name}）`)
+  console.log(`  存储路径：${res.dir}`)
+  if (res.replacedUuid) {
+    console.log(`ℹ 已同时解除原绑定：${res.replacedUuid}`)
+  }
+  if (res.hasProjectDir) {
+    warn("当前项目仍存在 docs/memory/（项目级优先），如需切换到全局存储请运行 uni-memory migrate --scope global")
+  }
+}
+
+export function renameGlobalProject(root, newName, { uuid, env } = {}) {
+  const cleanName = String(newName ?? "").replace(/\s+/g, " ").trim()
+  if (!cleanName) {
+    throw new Error("新项目名不能为空，例如：uni-memory rename <新项目名>")
+  }
+
+  let targetMeta
+  if (uuid) {
+    const cleanPrefix = String(uuid).trim()
+    const { match, candidates } = findGlobalProjectByPrefix(cleanPrefix, env)
+    if (candidates.length === 0) {
+      throw new Error(`未找到匹配前缀 "${cleanPrefix}" 的全局项目（运行 uni-memory projects 查看可用列表）`)
+    }
+    if (candidates.length > 1) {
+      const lines = candidates.map((c) => `  - ${c.uuid} (${c.name})`).join("\n")
+      throw new Error(`前缀 "${cleanPrefix}" 匹配到多个全局项目，请提供更长的前缀：\n${lines}`)
+    }
+    targetMeta = readProjectMeta(match.uuid, env) || match
+  } else {
+    const store = resolveMemoryStore(root, { env, autoBind: false, checkShadowedGlobal: false })
+    if (store.scope === "project") {
+      throw new Error(
+        "当前项目使用的是项目级 docs/memory/，仅全局记忆项目支持修改项目名（如需修改指定全局项目请传 --uuid <前缀>）",
+      )
+    }
+    if (store.scope === "none" || !store.uuid) {
+      throw new Error("当前目录未绑定任何全局记忆库（运行 uni-memory projects 查看列表，或传 --uuid <前缀> 指定项目）")
+    }
+    targetMeta = readProjectMeta(store.uuid, env) || store.meta
+  }
+
+  const oldName = targetMeta.name
+  const dir = globalProjectDir(targetMeta.uuid, env)
+  if (oldName === cleanName) {
+    return { uuid: targetMeta.uuid, oldName, name: cleanName, changed: false, dir, meta: targetMeta }
+  }
+
+  const saved = saveProjectMetaAndSyncRegistry({ ...targetMeta, name: cleanName }, env)
+  return { uuid: saved.uuid, oldName, name: saved.name, changed: true, dir, meta: saved }
+}
+
+function cmdUnbind(root) {
+  let res
+  try {
+    res = unbindGlobalProject(root)
+  } catch (err) {
+    die(err.message || String(err))
+  }
+  ok(`已解除当前目录与全局项目 ${res.uuid}（${res.name}）的绑定`)
+  console.log(`ℹ 全局记忆数据仍完整保留在：${res.dir}（随时可用 uni-memory bind ${res.uuid.slice(0, 8)} 重绑）`)
+}
+
+function cmdRename(root, args) {
+  const newName = args._.join(" ").trim()
+  if (!newName) die("缺少新项目名，例如：uni-memory rename <新项目名> [--uuid <前缀>]")
+  if (args.uuid === true) die("选项 --uuid 缺少前缀参数")
+
+  let res
+  try {
+    res = renameGlobalProject(root, newName, { uuid: args.uuid || undefined })
+  } catch (err) {
+    die(err.message || String(err))
+  }
+
+  if (!res.changed) {
+    ok(`全局项目名称未变化：${res.name}（${res.uuid}）`)
+    return
+  }
+  ok(`已修改全局项目名称：${res.oldName} -> ${res.name}（${res.uuid}）`)
 }
 
 export const MEMORY_COMMANDS = new Set([
@@ -3284,6 +4272,11 @@ export const MEMORY_COMMANDS = new Set([
   "touch",
   "gc",
   "stats",
+  "status",
+  "projects",
+  "bind",
+  "unbind",
+  "rename",
   "migrate",
   "clean",
 ])
@@ -3295,6 +4288,10 @@ export function runMemoryCommand(command, rawArgs = []) {
   }
 
   const args = parseArgs(rawArgs)
+  if (command === "projects") {
+    cmdProjects(args)
+    return
+  }
   const root = path.resolve(args.root && args.root !== true ? String(args.root) : findRoot())
 
   switch (command) {
@@ -3348,6 +4345,18 @@ export function runMemoryCommand(command, rawArgs = []) {
       return
     case "stats":
       cmdStats(root, args)
+      return
+    case "status":
+      cmdStatus(root, args)
+      return
+    case "bind":
+      cmdBind(root, args)
+      return
+    case "unbind":
+      cmdUnbind(root)
+      return
+    case "rename":
+      cmdRename(root, args)
       return
     case "migrate":
       cmdMigrate(root, args)

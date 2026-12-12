@@ -8,8 +8,36 @@ export const SQLITE_SCHEMA_VERSION = "1"
 
 let cachedSqliteModule = null
 
-export function sqliteDbPath(root) {
-  return path.join(root, "docs", "memory", SQLITE_DB_NAME)
+export function resolveSqliteTarget(target, options = {}) {
+  const storageScope =
+    options.storageScope ||
+    (options.scope === "global" || options.scope === "project" ? options.scope : null) ||
+    (target && typeof target === "object" && (target.scope === "global" || target.scope === "project")
+      ? target.scope
+      : "project")
+
+  if (target && typeof target === "object") {
+    const dbFile =
+      options.dbFile ||
+      target.dbFile ||
+      (options.storeDir
+        ? path.join(options.storeDir, SQLITE_DB_NAME)
+        : target.storeDir
+          ? path.join(target.storeDir, SQLITE_DB_NAME)
+          : path.join(target.projectRoot || target.root, "docs", "memory", SQLITE_DB_NAME))
+    return { dbFile, scope: storageScope }
+  }
+
+  const dbFile =
+    options.dbFile ||
+    (options.storeDir
+      ? path.join(options.storeDir, SQLITE_DB_NAME)
+      : path.join(target, "docs", "memory", SQLITE_DB_NAME))
+  return { dbFile, scope: storageScope }
+}
+
+export function sqliteDbPath(target, options = {}) {
+  return resolveSqliteTarget(target, options).dbFile
 }
 
 export function supportsSqlite(version = process.versions.node) {
@@ -160,29 +188,52 @@ function ensureSchema(db) {
 }
 
 export function openSqliteDatabase(dbFile, options = {}) {
-  const { createDir = true, nodeVersion = process.versions.node } = options
+  const { createDir = true, nodeVersion = process.versions.node, scope = "project" } = options
   const { DatabaseSync } = loadNodeSqlite(nodeVersion)
   if (createDir) {
     fs.mkdirSync(path.dirname(dbFile), { recursive: true })
   }
   const db = new DatabaseSync(dbFile)
-  db.exec("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;")
-  ensureSchema(db)
-  return db
+  try {
+    if (scope === "global") {
+      // 必须先设置 busy_timeout，避免多工作树并发打开时 PRAGMA journal_mode = WAL 立即报 SQLITE_BUSY
+      db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
+      const currentMode = String(db.prepare("PRAGMA journal_mode").get()?.journal_mode || "").toLowerCase()
+      if (currentMode !== "wal") {
+        db.exec("PRAGMA journal_mode = WAL;")
+      }
+    } else {
+      db.exec("PRAGMA busy_timeout = 3000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = DELETE;")
+    }
+    const hasSchema = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'")
+      .get()
+    if (!hasSchema) {
+      ensureSchema(db)
+    }
+    return db
+  } catch (error) {
+    try {
+      db.close()
+    } catch {
+      // ignore close failure
+    }
+    throw error
+  }
 }
 
-export function withSqliteDatabase(root, fn, options = {}) {
-  const dbFile = sqliteDbPath(root)
-  const db = openSqliteDatabase(dbFile, options)
+export function withSqliteDatabase(target, fn, options = {}) {
+  const resolved = resolveSqliteTarget(target, options)
+  const db = openSqliteDatabase(resolved.dbFile, { ...options, scope: resolved.scope })
   try {
-    return fn(db, dbFile)
+    return fn(db, resolved.dbFile)
   } finally {
     db.close()
   }
 }
 
-export function initSqliteDb(root, options = {}) {
-  return withSqliteDatabase(root, (_db, dbFile) => dbFile, options)
+export function initSqliteDb(target, options = {}) {
+  return withSqliteDatabase(target, (_db, dbFile) => dbFile, options)
 }
 
 function runTransaction(db, fn) {
@@ -350,13 +401,13 @@ function upsertEntryInTx(db, entry) {
   )
 }
 
-export function sqliteListEntries(root, { archived = false, includeArchived = false } = {}) {
-  const dbFile = sqliteDbPath(root)
+export function sqliteListEntries(target, { archived = false, includeArchived = false } = {}) {
+  const dbFile = sqliteDbPath(target)
   if (!fs.existsSync(dbFile)) {
     assertSqliteSupported()
     return []
   }
-  return withSqliteDatabase(root, (db, file) => {
+  return withSqliteDatabase(target, (db, file) => {
     const sql = includeArchived
       ? "SELECT * FROM memories ORDER BY id ASC"
       : "SELECT * FROM memories WHERE archived = ? ORDER BY id ASC"
@@ -365,15 +416,15 @@ export function sqliteListEntries(root, { archived = false, includeArchived = fa
   })
 }
 
-export function sqliteGetEntry(root, rawId, { includeArchived = true } = {}) {
+export function sqliteGetEntry(target, rawId, { includeArchived = true } = {}) {
   const id = String(rawId || "").trim().replace(/\.md$/, "")
   if (!id) return null
-  const dbFile = sqliteDbPath(root)
+  const dbFile = sqliteDbPath(target)
   if (!fs.existsSync(dbFile)) {
     assertSqliteSupported()
     return null
   }
-  return withSqliteDatabase(root, (db, file) => {
+  return withSqliteDatabase(target, (db, file) => {
     const sql = includeArchived
       ? "SELECT * FROM memories WHERE id = ?"
       : "SELECT * FROM memories WHERE id = ? AND archived = 0"
@@ -383,16 +434,16 @@ export function sqliteGetEntry(root, rawId, { includeArchived = true } = {}) {
   })
 }
 
-export function sqliteUpsertEntry(root, entry) {
-  return withSqliteDatabase(root, (db) => {
+export function sqliteUpsertEntry(target, entry) {
+  return withSqliteDatabase(target, (db) => {
     runTransaction(db, () => {
       upsertEntryInTx(db, entry)
     })
   })
 }
 
-export function sqliteUpsertMany(root, entries, { replace = false } = {}) {
-  return withSqliteDatabase(root, (db) => {
+export function sqliteUpsertMany(target, entries, { replace = false } = {}) {
+  return withSqliteDatabase(target, (db) => {
     runTransaction(db, () => {
       if (replace) {
         db.exec("DELETE FROM memories_fts; DELETE FROM memory_tags; DELETE FROM memory_sources; DELETE FROM memories;")
@@ -404,10 +455,10 @@ export function sqliteUpsertMany(root, entries, { replace = false } = {}) {
   })
 }
 
-export function sqliteDeleteEntry(root, rawId) {
+export function sqliteDeleteEntry(target, rawId) {
   const id = String(rawId || "").trim().replace(/\.md$/, "")
   if (!id) return false
-  return withSqliteDatabase(root, (db) => {
+  return withSqliteDatabase(target, (db) => {
     return runTransaction(db, () => {
       db.prepare("DELETE FROM memories_fts WHERE memory_id = ?").run(id)
       const res = db.prepare("DELETE FROM memories WHERE id = ?").run(id)
@@ -416,9 +467,9 @@ export function sqliteDeleteEntry(root, rawId) {
   })
 }
 
-export function sqliteArchiveEntries(root, items) {
+export function sqliteArchiveEntries(target, items) {
   if (!items.length) return 0
-  return withSqliteDatabase(root, (db) => {
+  return withSqliteDatabase(target, (db) => {
     return runTransaction(db, () => {
       const stmt = db.prepare("UPDATE memories SET archived = 1, archive_month = ? WHERE id = ?")
       let changed = 0
@@ -431,8 +482,8 @@ export function sqliteArchiveEntries(root, items) {
   })
 }
 
-export function sqliteDbSizeBytes(root) {
-  const dbFile = sqliteDbPath(root)
+export function sqliteDbSizeBytes(target) {
+  const dbFile = sqliteDbPath(target)
   if (!fs.existsSync(dbFile)) return 0
   return fs.statSync(dbFile).size
 }
@@ -460,7 +511,7 @@ function findBestSnippet(entry, needles) {
   return entry.conclusion || ""
 }
 
-export function sqliteSearchEntries(root, queryInfo, options = {}) {
+export function sqliteSearchEntries(target, queryInfo, options = {}) {
   const {
     limit = 10,
     type = "",
@@ -473,7 +524,7 @@ export function sqliteSearchEntries(root, queryInfo, options = {}) {
     includeArchive = false,
   } = options
 
-  const dbFile = sqliteDbPath(root)
+  const dbFile = sqliteDbPath(target)
   if (!fs.existsSync(dbFile)) {
     assertSqliteSupported()
     return { total: 0, items: [] }
@@ -532,7 +583,7 @@ export function sqliteSearchEntries(root, queryInfo, options = {}) {
     params.push(normFile, filePrefix, normFile, normFile)
   }
 
-  return withSqliteDatabase(root, (db, dbPath) => {
+  return withSqliteDatabase(target, (db, dbPath) => {
     const sql = `
       SELECT m.*, bm25(memories_fts, 0.0, 12.0, 8.0, 6.0, 4.0, 2.0) AS fts_rank
       FROM memories_fts
@@ -593,13 +644,13 @@ export function sqliteSearchEntries(root, queryInfo, options = {}) {
   })
 }
 
-export function sqliteListActiveEntries(root, { seenIds = [] } = {}) {
-  const dbFile = sqliteDbPath(root)
+export function sqliteListActiveEntries(target, { seenIds = [] } = {}) {
+  const dbFile = sqliteDbPath(target)
   if (!fs.existsSync(dbFile)) {
     assertSqliteSupported()
     return []
   }
-  return withSqliteDatabase(root, (db, file) => {
+  return withSqliteDatabase(target, (db, file) => {
     const cleanSeen = seenIds.map((id) => String(id)).filter(Boolean)
     if (!cleanSeen.length) {
       const rows = db

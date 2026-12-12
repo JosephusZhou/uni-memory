@@ -6,13 +6,17 @@ import path from "node:path"
 import { afterEach, describe, it } from "node:test"
 import { fileURLToPath } from "node:url"
 
+import { createGlobalProject } from "../src/global-store.mjs"
 import {
   appendChangeLog,
+  bindGlobalProject,
   checkMemory,
   cleanUnusedStorage,
   collectStats,
   contextEntries,
   gcEntries,
+  getMemoryStatus,
+  listGlobalProjects,
   loadConfig,
   migrateStorage,
   parseFrontmatter,
@@ -20,8 +24,11 @@ import {
   scanSecrets,
   searchEntries,
   tokenizeQuery,
+  unbindGlobalProject,
   updateFrontmatter,
+  updateProjectConfig,
 } from "../src/memory.mjs"
+import { resolveEnv } from "../src/paths.mjs"
 import { initSqliteDb, sqliteUpsertEntry, supportsSqlite } from "../src/storage-sqlite.mjs"
 
 const SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../bin/uni-memory.mjs")
@@ -1368,5 +1375,36 @@ sources: []
     // 3. 删除孤立 .md 后恢复通过
     fs.unlinkSync(orphanFile)
     assert.equal(checkMemory(root, { noGit: true }).errors.length, 0)
+  })
+
+  it("非 Git 目录移动后可通过 bindGlobalProject 前缀重绑并保留原记忆，unbind 不删数据", () => {
+    const tmp = makeProject()
+    const env = resolveEnv({ homeDir: path.join(tmp, "home") })
+    const oldDir = path.join(tmp, "old-workspace")
+    const movedDir = path.join(tmp, "moved-workspace")
+    fs.mkdirSync(oldDir, { recursive: true })
+    fs.mkdirSync(movedDir, { recursive: true })
+
+    const created = createGlobalProject({ name: "plain-app", paths: [oldDir] }, env)
+    updateProjectConfig(oldDir, { storage: "markdown" }, { storeDir: created.dir })
+    fs.writeFileSync(
+      path.join(created.dir, "2026-12-11-keep-me.md"),
+      `---\nid: "2026-12-11-keep-me"\ntitle: "移动目录不丢记忆"\ntype: decision\nstatus: active\nscope: general\ntags: ["move"]\nsources: []\ncreated: 2026-12-11\nupdated: 2026-12-11\nconfidence: high\n---\n\n# 移动目录不丢记忆\n\n## 结论\n\n通过 UUID 重绑继续使用。\n`,
+      "utf8",
+    )
+
+    assert.equal(getMemoryStatus(movedDir, { env }).initialized, false)
+    const bound = bindGlobalProject(movedDir, created.uuid.slice(0, 8), { env })
+    assert.equal(bound.uuid, created.uuid)
+    assert.equal(getMemoryStatus(movedDir, { env }).scope, "global")
+    assert.equal(searchEntries(movedDir, "移动目录不丢记忆", { env }).total, 1)
+
+    const listed = listGlobalProjects({ env })
+    assert.equal(listed.total, 1)
+    assert.equal(listed.projects[0].activeCount, 1)
+
+    unbindGlobalProject(movedDir, { env })
+    assert.equal(getMemoryStatus(movedDir, { env }).initialized, false)
+    assert.equal(fs.existsSync(path.join(created.dir, "2026-12-11-keep-me.md")), true)
   })
 })

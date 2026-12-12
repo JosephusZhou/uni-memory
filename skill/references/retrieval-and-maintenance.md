@@ -6,8 +6,8 @@
 
 不要一上来把所有记忆读一遍，那会浪费上下文。按下面顺序做：
 
-1. **确认启用前提**：先确认项目根目录存在 `docs/memory/`；如果不存在，说明该项目未通过 `uni-memory init` 启用记忆，直接跳过。
-2. **按文件预取（优先）**：按待改动文件或当前 git 改动执行上下文预取（自动附带核心铁律，Markdown 与 SQLite 后端通用）：
+1. **确认启用前提**：先确认项目根目录存在 `docs/memory/`，或静默运行 `uni-memory status --check` 返回 0；若两者均未命中，说明该项目未启用记忆，直接跳过（禁止手动扫描 `~/.uni-memory/`）。
+2. **按文件预取（优先）**：按待改动文件或当前 git 改动执行上下文预取（自动附带核心铁律，项目级/全局级、Markdown/SQLite 通用）：
 
    ```bash
    uni-memory context src/auth/session.ts --git-diff
@@ -78,11 +78,12 @@ uni-memory stats
 
 记忆不绑定任何一个 Agent，工具与数据完全分离：
 
-1. **项目数据层**：`docs/memory/` 是唯一事实来源，支持两种存储模式（可通过 `uni-memory migrate --to sqlite|markdown` 无损互转）：
-   - **`markdown`（默认，兼容 Node >= 18）**：纯文本文件随仓库提交，适合团队共享与 Git PR Review。
-   - **`sqlite`（需 Node >= 22.5）**：单文件 `docs/memory/memory.db`（FTS5 强检索、实时索引），初始化时默认写入 `docs/memory/.gitignore` 忽略 `memory.db*`，适合单人开发与本地高频读写。
-2. **本机全局工具层**：通过 `uni-memory install -g` 安装一次即可——全局技能统一放在 `~/.agents/skills/uni-memory/`，需要独立目录的 Agent 通过单技能软链共享真源，原生读取 `~/.agents/skills` 的 Agent 直接加载；全局提示词块通过 `docs/memory/` 门控按需生效。
-3. **项目启用开关**：在需要启用记忆的仓库里运行一次 `uni-memory init` 创建 `docs/memory/` 即可；如需为不支持全局规则文件的 IDE 或未装全局配置的协作者补规则，再按需运行 `uni-memory install`。
+1. **项目数据层（作用域 × 格式正交）**：每个项目独立隔离，可自由选择存储位置（`project` / `global`）与存储格式（`markdown` / `sqlite`），随时通过 `uni-memory migrate --scope <global|project> [--to <sqlite|markdown>]` 无损互迁：
+   - **项目级（`<root>/docs/memory/`）**：随仓库管理，优先于全局存储；适合团队共享与 PR Review。
+   - **全局级（`~/.uni-memory/projects/<uuid>/`）**：项目目录零文件污染；通过 `git-common-dir` + 归一化 `origin` 远程地址自动识别所有 Git worktree 与重新 clone 的仓库（SQLite 模式下自动启用 `WAL` 改善多工作树并发），并支持 `uni-memory projects` / `bind` / `unbind` 手动管理。
+   - **`markdown`（默认，兼容 Node >= 18）** vs **`sqlite`（需 Node >= 22.5，FTS5 强检索 + 实时索引）**：两种作用域下命令语义完全一致。
+2. **本机全局工具层**：通过 `uni-memory install -g` 安装一次即可——全局技能统一放在 `~/.agents/skills/uni-memory/`，需要独立目录的 Agent 通过单技能软链共享真源，原生读取 `~/.agents/skills` 的 Agent 直接加载；全局提示词块（`v3`）通过 `docs/memory/` 与 `uni-memory status --check` 门控按需生效。
+3. **项目启用开关**：在需要启用记忆的仓库里运行一次 `uni-memory init`（交互终端两步选位置与格式，或直接 `uni-memory init --scope global --storage sqlite --yes`）即可；如需为不支持全局规则文件的 IDE 或未装全局配置的协作者补规则，再按需运行 `uni-memory install`。
 
 ## 6. CI 与提交
 

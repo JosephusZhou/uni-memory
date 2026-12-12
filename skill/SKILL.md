@@ -1,16 +1,17 @@
 ---
 name: uni-memory
-description: 在已初始化 docs/memory/ 的项目中，于开发任务开始前检索项目记忆，并在完成功能开发、修复缺陷、重构、依赖升级或技术决策后，通过记忆闸门判断是否值得沉淀为可复用的项目记忆（根因、取舍、约定、第三方行为、验证命令），使用 uni-memory CLI 写入项目根目录 docs/memory 并更新索引。用于跨会话、跨 Agent 保留项目知识。
+description: 在已初始化 Uni Memory（项目级 docs/memory/ 或全局级 ~/.uni-memory/，通过 uni-memory status --check 验证）的项目中，于开发任务开始前检索项目记忆，并在完成功能开发、修复缺陷、重构、依赖升级或技术决策后，通过记忆闸门判断是否值得沉淀为可复用的项目记忆（根因、取舍、约定、第三方行为、验证命令），使用 uni-memory CLI 自动写入当前作用域存储并更新索引。用于跨会话、跨 Agent、跨工作树保留项目知识。
 ---
 
 # Uni Memory
 
-把这次踩过的坑、做过的取舍、验证过的命令，变成项目里可检索、可审查、可跨 Agent 复用的记忆。记忆只落在项目目录的 `docs/memory/`，不写入任何 Agent 的私有记忆。
+把这次踩过的坑、做过的取舍、验证过的命令，变成项目里可检索、可审查、可跨 Agent 复用的记忆。记忆统一由 `uni-memory` CLI 落在项目级 `docs/memory/` 或按项目隔离的本机全局目录 `~/.uni-memory/projects/<uuid>/` 中，不写入任何 Agent 的私有记忆。
 
 ## 启用前提
 
-- **仅在项目根目录存在 `docs/memory/` 时启用**（由 `uni-memory init` 初始化）。
-- 若当前仓库没有 `docs/memory/`，**完全跳过本技能**：不要自动创建 `docs/memory/`，也不要在回复中提“本次无可复用记忆”，除非用户明确要求初始化或记录项目记忆。
+- **仅在当前项目已通过 `uni-memory init` 启用记忆时生效**：项目根目录存在 `docs/memory/`，**或**静默运行 `uni-memory status --check` 退出码为 0（表明已绑定全局记忆 `~/.uni-memory/projects/<uuid>/`）。
+- **禁止手动检查或扫描 `~/.uni-memory/` 目录结构**，一律交由 `uni-memory` CLI 自动识别当前项目（项目级 `docs/memory/` 优先于全局存储）。
+- 若当前仓库既无 `docs/memory/`，且 `uni-memory status --check` 返回未初始化，则**完全跳过本技能**：不要自动创建 `docs/memory/` 或全局存储，也不要在回复中提“本次无可复用记忆”，除非用户明确要求初始化或记录项目记忆。
 
 ## 何时使用
 
@@ -37,27 +38,28 @@ description: 在已初始化 docs/memory/ 的项目中，于开发任务开始�
 
 ## 硬性规则
 
-1. **位置固定**：所有项目记忆统一通过 `uni-memory` CLI 落在 `docs/memory/`（支持 `markdown` 文件与 `sqlite` 单文件数据库两种后端，由 `docs/memory/config.json` 决定）。不写到其他目录，不写 Agent 私有记忆。
+1. **位置由 CLI 统一路由**：所有项目记忆统一通过 `uni-memory` CLI 落在当前生效存储中——项目级 `<root>/docs/memory/` 或全局级 `~/.uni-memory/projects/<uuid>/`（均支持 `markdown` 与 `sqlite` 两种后端，由当前存储的 `config.json` 决定；两者并存时项目级优先）。不手动操作 `~/.uni-memory/`，不写 Agent 私有记忆。
 2. **一条记忆一个结论**：两个独立结论拆成两条记忆；不要把一次任务写成流水账。
 3. **先查重再写**：先用 `uni-memory search` 搜关键词；同一主题用 `uni-memory edit <id>` 更新旧记忆，不新建重复条目。
 4. **必须有证据**：文件路径、符号名、报错原文、版本号、验证命令，至少有一项可复核。
 5. **不写秘密**：密钥、密码、Cookie、Token、个人数据一律不写；用 `{env:NAME}` 或占位符。
 6. **不贴大段代码**：超过 20 行的代码用“文件路径 + 符号/函数名”指代。
 7. **低置信不写**：没验证过的猜测不落盘；确有价值时标 `confidence: low`，并写清验证缺口。
-8. **必须走 CLI 读写（严禁手写 `.md`）**：所有读写一律使用 `uni-memory context / search / get / new / edit / check`，**严禁使用文件工具直接创建或修改 `docs/memory/*.md`**（SQLite 模式下记忆存在 `docs/memory/memory.db`，手写 `.md` 会绕过数据库、无法被检索且会被 `uni-memory check` 报错拦截），也不要手改 `INDEX.md` / `HISTORY.md`。
+8. **必须走 CLI 读写（严禁手写 `.md`）**：所有读写一律使用 `uni-memory status / context / search / get / new / edit / check`，**严禁使用文件工具直接创建或修改 `docs/memory/*.md` 或 `~/.uni-memory/` 下的文件**（SQLite 模式下手写 `.md` 会绕过数据库、无法被检索且会被 `uni-memory check` 报错拦截），也不要手改 `INDEX.md` / `HISTORY.md`。
 9. **每次最多 1–2 条**：宁可少写，不要为了完成任务硬凑。
 10. **冲突时以代码为准**：记忆和当前代码不一致，先信代码，再把记忆标为 `stale` 或更新。
 
 ## 工作流
 
-> 下面的命令默认在项目根目录执行；如果当前目录不是根目录，加 `--root <项目根>`。以下命令在 Markdown 与 SQLite 模式下完全通用。
+> 下面的命令默认在项目根目录执行；如果当前目录不是根目录，加 `--root <项目根>`。以下命令在项目级 / 全局级、Markdown / SQLite 模式下完全通用。
 
 ### A. 开始任务：先检索，再动手
 
-1. 检查 `docs/memory/` 是否存在；不存在就直接跳过。
+1. 确认项目已启用记忆：检查 `docs/memory/` 是否存在，若不存在则静默运行 `uni-memory status --check`；未初始化就直接跳过。
 2. 优先按即将改动的文件做上下文预取，或用关键词检索（支持中文 2 字词与 `--brief` 摘要），按需通过 `uni-memory get <id>` 打开最多 3 条最相关的记忆：
 
    ```bash
+   uni-memory status --check
    uni-memory context src/auth/session.ts --git-diff
    uni-memory search "<模块/报错/技术名>" --brief --limit 5
    uni-memory get <id>
@@ -118,7 +120,8 @@ description: 在已初始化 docs/memory/ 的项目中，于开发任务开始�
 - 核心铁律：`uni-memory pin <id>` / `uni-memory unpin <id>`
 - 替代 / 过期 / 复核：`uni-memory supersede <旧id> --by <新id>` / `uni-memory stale <id>` / `uni-memory touch <id> [--activate]`
 - 归档清理与健康度：`uni-memory gc [--write]` / `uni-memory stats`
-- 存储后端互转与清理：`uni-memory migrate --to sqlite|markdown`（SQLite 需 Node.js >= 22.5）/ `uni-memory clean [--dry-run]`（清理迁移后残留的旧后端备份）
+- 状态与全局项目管理：`uni-memory status [--check|--json]` / `uni-memory projects [--json]` / `uni-memory bind <uuid前缀>` / `uni-memory unbind` / `uni-memory rename <新项目名> [--uuid <前缀>]`
+- 存储位置与后端无损迁移：`uni-memory migrate --scope global|project [--to sqlite|markdown]` / `uni-memory migrate --to sqlite|markdown` / `uni-memory clean [--dry-run]`
 
 ## 参考文档
 

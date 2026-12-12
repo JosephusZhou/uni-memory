@@ -10,7 +10,12 @@ import {
   globalSkillLinkPath,
   resolveAgentSelection,
 } from "./agents.mjs"
-import { checkMemory, collectStats, findRoot, loadConfig, memoryDir } from "./memory.mjs"
+import {
+  checkGlobalStoreHealth,
+  lookupGlobalMatch,
+  resolveMemoryStore,
+} from "./global-store.mjs"
+import { checkMemory, collectStats, findRoot, loadConfig, projectMemoryDir } from "./memory.mjs"
 import { initProject, resolveGitPreCommitHookPath } from "./init.mjs"
 import {
   buildLegacyHookCleanupOps,
@@ -551,6 +556,12 @@ export function uninstallGlobal({
     }
   }
 
+  if (fs.existsSync(env.globalStoreDir) || purgeCli) {
+    notes.push(
+      `已保留本机全局记忆数据（未删除）：${env.globalStoreDir}（如需清理请先手动备份再删除）`,
+    )
+  }
+
   let applied = 0
   if (!dryRun) {
     for (const item of ops) {
@@ -649,12 +660,22 @@ export function doctorGlobal(env, { repoDir, entryScript, platform = process.pla
 
   warnings.push(...collectGlobalLegacyHookWarnings(env, state.canonicalExists))
 
+  const globalStoreHealth = checkGlobalStoreHealth(env)
+  if (globalStoreHealth.exists) {
+    notes.push(`全局记忆存储：${globalStoreHealth.storeDir}（共 ${globalStoreHealth.projectCount} 个项目）`)
+    problems.push(...globalStoreHealth.errors)
+    warnings.push(...globalStoreHealth.warnings)
+  } else {
+    notes.push(`全局记忆存储：${globalStoreHealth.storeDir}（暂无全局项目）`)
+  }
+
   return {
     ok: problems.length === 0,
     problems,
     warnings,
     notes,
     installMode: installInfo,
+    globalStoreHealth,
     state,
   }
 }
@@ -913,12 +934,21 @@ export function updateProject({
   const notes = []
   let initApplied = 0
 
-  // 1. 若项目已初始化 docs/memory/，刷新托管 RULES.md 并重建索引
-  if (fs.existsSync(memoryDir(root))) {
+  // 1. 若项目已初始化项目级 docs/memory/，刷新托管 RULES.md 并重建索引；
+  // 若仅启用全局存储则严禁创建 docs/memory/，仅提示使用 update -g 刷新全局资产
+  const projMemDir = projectMemoryDir(root)
+  if (fs.existsSync(projMemDir)) {
     const initRes = initProject({ projectRoot: root, env: resolvedEnv, dryRun, warnLegacyHooks: false })
     initOps.push(...initRes.ops)
     initApplied = initRes.applied
     warnings.push(...initRes.warnings)
+  } else {
+    const globalMatch = lookupGlobalMatch(root, { env: resolvedEnv, autoBind: false })
+    if (globalMatch) {
+      notes.push(
+        `当前项目使用全局记忆存储（UUID: ${globalMatch.uuid}），未创建 docs/memory/；全局 Skill 与提示词请通过 \`uni-memory update -g\` 刷新`,
+      )
+    }
   }
 
   // 2. 仅刷新已存在托管块的 AGENTS.md / CLAUDE.md
@@ -1160,8 +1190,8 @@ export function uninstallProject({
     }
   }
 
-  // 5. 默认绝不动 docs/memory/；仅显式 --purge-data 才删除
-  const memDir = memoryDir(root)
+  // 5. 默认绝不动 docs/memory/；仅显式 --purge-data 才删除项目内 docs/memory/（绝不删全局 ~/.uni-memory/）
+  const memDir = projectMemoryDir(root)
   if (purgeData && fs.existsSync(memDir)) {
     ops.push({
       op: "-",
@@ -1186,10 +1216,15 @@ export function uninstallProject({
 
 export function doctorProject(projectRoot, env, options = {}) {
   const root = path.resolve(projectRoot)
+  const resolvedEnv = env || resolveEnv()
   const nodeVersion = options.nodeVersion || process.versions.node
-  const globalState = inspectGlobalState(env)
-  const memDir = memoryDir(root)
-  const hasMemoryDir = fs.existsSync(memDir)
+  const globalState = inspectGlobalState(resolvedEnv)
+  const store = resolveMemoryStore(root, {
+    env: resolvedEnv,
+    autoBind: false,
+    checkShadowedGlobal: true,
+  })
+  const hasStore = store.scope !== "none"
   const legacy = detectLegacyProjectArtifacts(root)
 
   const problems = []
@@ -1200,11 +1235,23 @@ export function doctorProject(projectRoot, env, options = {}) {
   notes.push(`全局 Skill：${globalState.canonicalExists ? "已安装 ✔" : "未安装（建议运行 uni-memory install -g）"}`)
 
   let storage = null
-  if (!hasMemoryDir) {
-    problems.push("项目尚未初始化 docs/memory/（运行 uni-memory init 初始化）")
+  if (!hasStore) {
+    problems.push("项目尚未初始化记忆存储（运行 uni-memory init 或 uni-memory init --scope global 初始化）")
+  } else if (store.scope === "project") {
+    storage = loadConfig(store).config.storage
+    notes.push("生效作用域：project")
+    notes.push(`记忆目录：${path.relative(root, store.storeDir) || "docs/memory"} ✔`)
+    notes.push(`存储后端：${storage}`)
+    if (store.shadowedGlobal) {
+      warnings.push(
+        `检测到双存储冲突：项目级 docs/memory/ 优先于全局记忆 ${store.shadowedGlobal.uuid}（${store.shadowedGlobal.meta?.name || "unnamed"}）；建议运行 uni-memory migrate 或 uni-memory unbind 整合`,
+      )
+    }
   } else {
-    storage = loadConfig(root).config.storage
-    notes.push(`记忆目录：${path.relative(root, memDir) || "docs/memory"} ✔`)
+    storage = loadConfig(store).config.storage
+    notes.push("生效作用域：global")
+    notes.push(`全局 UUID：${store.uuid}${store.meta?.name ? `（${store.meta.name}）` : ""}`)
+    notes.push(`存储路径：${store.storeDir} ✔`)
     notes.push(`存储后端：${storage}`)
   }
 
@@ -1223,7 +1270,7 @@ export function doctorProject(projectRoot, env, options = {}) {
       warnings.push(`项目内存在本地 Skill（${rel}），与全局 Skill 重复（建议运行 uni-memory uninstall --yes 清理旧版项目技能）`)
     }
   }
-  warnings.push(...collectGlobalLegacyHookWarnings(env, globalState.canonicalExists))
+  warnings.push(...collectGlobalLegacyHookWarnings(resolvedEnv, globalState.canonicalExists))
 
   // 检查已有项目 AGENTS.md 规则块与旁挂规则版本/内容
   const projectPromptBody = loadProjectPromptBody()
@@ -1260,7 +1307,7 @@ export function doctorProject(projectRoot, env, options = {}) {
 
   let checkResult = null
   let stats = null
-  if (hasMemoryDir) {
+  if (hasStore) {
     if (storage === "sqlite" && !supportsSqlite(nodeVersion)) {
       try {
         assertSqliteSupported(nodeVersion)
@@ -1268,17 +1315,21 @@ export function doctorProject(projectRoot, env, options = {}) {
         problems.push(err.message)
       }
     } else {
-      checkResult = checkMemory(root)
+      checkResult = checkMemory(store, { nodeVersion, env: resolvedEnv })
       if (checkResult.errors.length > 0) {
         for (const err of checkResult.errors) problems.push(`记忆校验错误：${err}`)
       }
       for (const w of checkResult.warnings) warnings.push(`记忆校验提醒：${w}`)
-      stats = collectStats(root, { noGit: true })
+      stats = collectStats(store, { noGit: true, env: resolvedEnv })
     }
   }
 
   return {
     ok: problems.length === 0,
+    scope: store.scope,
+    uuid: store.uuid,
+    storeDir: store.storeDir,
+    shadowedGlobal: store.shadowedGlobal,
     storage,
     problems,
     warnings,
