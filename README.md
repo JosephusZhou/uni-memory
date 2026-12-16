@@ -11,7 +11,7 @@
 
 ---
 
-平时用 AI 写代码，踩过的坑、技术取舍、项目约定、第三方库的怪癖、验证命令，换个会话或换个工具（比如从 Claude Code 切到 Codex 或 Cursor）就全忘了。`uni-memory` 把这些高价值知识统一沉淀到项目根目录的 `docs/memory/`，而工具本体、全局技能与提示词只在本机安装一次——**一次安装全项目复用，绝不往未启用的普通仓库塞任何插件或配置文件。**
+平时用 AI 写代码，踩过的坑、技术取舍、项目约定、第三方库的怪癖、验证命令，换个会话或换个工具（比如从 Claude Code 切到 Codex 或 TRAE）就全忘了。`uni-memory` 把这些高价值知识统一沉淀到项目根目录的 `docs/memory/`，而工具本体、全局技能与提示词只在本机安装一次——**一次安装全项目复用，绝不往未启用的普通仓库塞任何插件或配置文件。**
 
 ---
 
@@ -20,8 +20,8 @@
 1. **CLI 本体层（本机装一次）**
    - 纯 Node.js（零第三方 npm 依赖），通过 `install.sh` / `install.ps1` 或 `npm` 安装一次即可；支持 `uni-memory upgrade` 一键拉新并刷新全局技能与提示词。
 2. **Agent 接入层（`install` / `uninstall`）**
-   - **`uni-memory install -g`（推荐）**：把 Skill 真源写入 `~/.agents/skills/uni-memory/`，仅为需要独立目录的 Agent 建立**单技能软链**（原生扫描 `~/.agents/skills` 的工具不重复建链），绝不覆盖你原有的其他技能；同时向支持的 Agent 全局提示词文件幂等注入带 `docs/memory/` 门控的标记块。
-   - **`uni-memory install`（项目级，可选）**：面向团队协作（共享 `AGENTS.md` / `CLAUDE.md`）或 Cursor、TRAE 等没有纯文本全局规则文件的 IDE；检测到全局已有 Skill 时自动跳过项目级技能复制。
+   - **`uni-memory install -g`（推荐）**：把 Skill 真源写入 `~/.agents/skills/uni-memory/`，仅为需要独立目录的 Agent 建立**单技能软链**（原生扫描 `~/.agents/skills` 的工具不重复建链，并自动清理它们旧私有目录里遗留的软链与副本），绝不覆盖你原有的其他技能；同时向支持的 Agent 全局提示词文件幂等注入带 `docs/memory/` 门控的标记块。
+   - **`uni-memory install`（项目级，可选）**：面向团队协作（共享 `AGENTS.md` / `CLAUDE.md`）或 TRAE 等没有纯文本全局规则文件的 IDE；检测到全局已有 Skill 时自动跳过项目级技能复制。
 3. **项目记忆开关与读写层（`init` + 记忆命令）**
    - 进入想开启记忆的仓库运行一次 `uni-memory init`，生成 `docs/memory/` 即可自动激活全局门控；**未初始化 `docs/memory/` 的普通仓库完全静默跳过**，不会多出任何目录或冗余回复。
    - 统一通过 `uni-memory context` / `search` / `get` / `new --body` / `edit` / `check` 读写记忆，同时支持 **Markdown**（默认，纯文本进 Git）和 **SQLite**（FTS5 中英文检索 + 单文件实时索引）两种存储后端，并可随时无损互转。
@@ -83,7 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 --link
 # 交互式总览：自动探测本机 Agent 与当前安装状态，空格勾选，回车同步刷新
 uni-memory install -g
 
-# 非交互预览 / 自动全量接入本机已检测 Agent / 仅刷新已接入 Agent
+# 非交互预览 / 自动全量接入本机已安装 Agent / 仅刷新已接入 Agent
 uni-memory install -g --dry-run
 uni-memory install -g --yes
 uni-memory install -g --refresh
@@ -104,7 +104,7 @@ uni-memory init --scope global --storage sqlite --yes
 # 或使用快捷别名 -g
 uni-memory init -g --storage sqlite --name my-app --yes
 
-# 可选：若需要团队共享项目级 AGENTS.md 或使用 Cursor / TRAE 等无全局规则文件的 IDE
+# 可选：若需要团队共享项目级 AGENTS.md 或使用 TRAE 等无全局规则文件的 IDE
 uni-memory install
 ```
 
@@ -304,26 +304,35 @@ uni-memory clean
 
 ---
 
-## 支持的 AI 编程工具（14 款）
+## 支持的 AI 编程工具（13 款）
 
-全局真源固定为 `~/.agents/skills/uni-memory/`：原生读取 `~/.agents/skills` 的工具不建重复软链；其余工具仅在对应目录建立**单个技能软链**，绝不影响用户已有其他技能。
+全局真源固定为 `~/.agents/skills/uni-memory/`：原生读取 `~/.agents/skills` 的工具不建任何软链；只有 Claude Code、WorkBuddy（国内版）与 WorkBuddy AI（国际版）仍在各自目录建立**单个技能软链**，绝不影响用户已有其他技能。
 
-| 工具 ID | 名称 | 全局 Skill 策略 | 全局提示词文件 | 项目级旁挂规则 |
-| --- | --- | --- | --- | --- |
-| `claude-code` | Claude Code | 单技能软链 `~/.claude/skills/uni-memory` | `~/.claude/CLAUDE.md` | `CLAUDE.md` (`@AGENTS.md`) |
-| `codex` | Codex | 原生读 `~/.agents/skills` | `~/.codex/AGENTS.md` | `AGENTS.md` |
-| `opencode` | OpenCode | 单技能软链 `~/.config/opencode/skills/uni-memory` | `~/.config/opencode/AGENTS.md` | `AGENTS.md` |
-| `pi` | Pi | 原生读 `~/.agents/skills` | `~/.pi/agent/AGENTS.md` | `AGENTS.md` |
-| `omp` | Oh My Pi | 原生读 `~/.agents/skills` | `~/.omp/agent/AGENTS.md` | `AGENTS.md` |
-| `omo` | OmO | 原生读 `~/.agents/skills` | `~/.omo/agent/AGENTS.md` | `AGENTS.md` |
-| `antigravity` | Google Antigravity | 单技能软链 `~/.gemini/config/skills/uni-memory` | `~/.gemini/GEMINI.md` | `.agents/rules/uni-memory.md` |
-| `gemini-cli` | Gemini CLI | 单技能软链 `~/.gemini/skills/uni-memory` | `~/.gemini/GEMINI.md` | `AGENTS.md` |
-| `qoder-cn` | Qoder CN | 单技能软链 `~/.qoder-cn/skills/uni-memory` | `~/.qoder-cn/AGENTS.md` | `.qoder/rules/uni-memory.md` |
-| `qoder` | Qoder | 单技能软链 `~/.qoder/skills/uni-memory` | `~/.qoder/AGENTS.md` | `.qoder/rules/uni-memory.md` |
-| `trae-cn` | TRAE CN | 单技能软链 `~/.trae-cn/skills/uni-memory` | 无（按需项目级 `install`） | `.trae/rules/uni-memory.md` |
-| `trae` | TRAE | 单技能软链 `~/.trae/skills/uni-memory` | 无（按需项目级 `install`） | `.trae/rules/uni-memory.md` |
-| `cursor` | Cursor | 单技能软链 `~/.cursor/skills/uni-memory` | 无（按需项目级 `install`） | `.cursor/rules/uni-memory.mdc` |
-| `workbuddy` | WorkBuddy | 单技能软链 `~/.workbuddy/skills/uni-memory` | 无（按需项目级 `install`） | `AGENTS.md` |
+| 工具 ID | 名称 | 本机安装判定（CLI / 应用） | 全局 Skill 策略 | 全局提示词文件 | 项目级旁挂规则 |
+| --- | --- | --- | --- | --- | --- |
+| `claude-code` | Claude Code | `claude` / `Claude.app` | 单技能软链 `~/.claude/skills/uni-memory` | `~/.claude/CLAUDE.md` | `CLAUDE.md` (`@AGENTS.md`) |
+| `codex` | Codex | `codex` | 原生读 `~/.agents/skills` | `~/.codex/AGENTS.md` | `AGENTS.md` |
+| `opencode` | OpenCode | `opencode` | 原生读 `~/.agents/skills` | `~/.config/opencode/AGENTS.md` | `AGENTS.md` |
+| `pi` | Pi | `pi` | 原生读 `~/.agents/skills` | `~/.pi/agent/AGENTS.md` | `AGENTS.md` |
+| `omp` | Oh My Pi | `omp` | 原生读 `~/.agents/skills` | `~/.omp/agent/AGENTS.md` | `AGENTS.md` |
+| `antigravity` | Google Antigravity | `agy` / `Antigravity.app` | 原生读 `~/.agents/skills` | `~/.gemini/AGENTS.md` | `.agents/rules/uni-memory.md` |
+| `qoder-cn` | Qoder CN | `qoder` / `Qoder CN.app` | 原生读 `~/.agents/skills` | `~/.qoder-cn/AGENTS.md` | `.qoder/rules/uni-memory.md` |
+| `qoder` | Qoder | `Qoder.app` | 原生读 `~/.agents/skills` | `~/.qoder/AGENTS.md` | `.qoder/rules/uni-memory.md` |
+| `trae-cn` | TRAE CN | `trae` / `Trae CN.app` | 原生读 `~/.agents/skills` | 无（按需项目级 `install`） | `.trae/rules/uni-memory.md` |
+| `trae` | TRAE | `Trae.app` | 原生读 `~/.agents/skills` | 无（按需项目级 `install`） | `.trae/rules/uni-memory.md` |
+| `workbuddy` | WorkBuddy（国内版） | `workbuddy` / `WorkBuddy.app` | 单技能软链 `~/.workbuddy/skills/uni-memory` | `~/.workbuddy/AGENTS.md` | `AGENTS.md` |
+| `workbuddy-ai` | WorkBuddy AI（国际版） | `WorkBuddy AI.app` | 单技能软链 `~/.workbuddy-ai/skills/uni-memory` | `~/.workbuddy-ai/AGENTS.md` | `AGENTS.md` |
+| `minimax-code` | MiniMax Code | `mcode`、`mcode-tools` | 原生读 `~/.agents/skills` | `~/.minimax/AGENTS.md` | `AGENTS.md` |
+
+> **「本机已安装」怎么判**：只认 PATH 里的 CLI 可执行文件与已安装的应用程序（macOS 认 `Xxx.app`；Windows 认同名 `.exe`、开始菜单 `.lnk`、安装目录内的同名 `.exe`，扫描 `%LOCALAPPDATA%\Programs`、`%PROGRAMFILES%`、`%PROGRAMFILES(X86)%` 与开始菜单）。**配置目录不算安装证据**——卸载后的残留目录、以及 uni-memory 自己写提示词时创建的目录都不会被当成已安装。
+>
+> **未安装的 Agent**：交互式 `install -g` 里显示 `[未安装]` 且不可勾选；`--agents all` 只覆盖本机已安装的（关键字 `auto` / `all` / `none` 不区分大小写，Agent ID 区分大小写）；显式点名（`--agents qoder-cn`）仍会执行并打印告警，给装在非常规路径的用户留逃生舱。已接入过但工具已卸载的 Agent，其软链 / 提示词块**不会被自动删除**，`doctor -g` 会报警并给出 `uni-memory uninstall -g --agents <id>` 手动清理命令；`update -g` / `install -g --refresh` 只刷新**已经存在的**资产（不看能否检测到工具），所以检测不到时过旧的提示词块依然能升级，同时绝不会给没装的工具新建文件。
+>
+> **WorkBuddy 两个版本**：`~/.workbuddy` 是国内版、`~/.workbuddy-ai` 是国际版（配置目录名即版本标识），两者互不干扰，各自建软链、各自写自己的 `AGENTS.md`；两者都不读 `~/.agents/skills`。
+>
+> **已移除支持**：`omo`、`gemini-cli`、`cursor` 不再被检测与安装，`--agents` 传入这些 ID 会直接报错。它们的历史文件（全局软链、提示词块、`.cursor/rules/uni-memory.mdc` 等）**不会被自动清理**，需要时请手动删除。
+>
+> **遗留清理**：改为原生读取公共目录的工具（opencode、qoder-cn、qoder、trae-cn、trae），其旧私有目录里的 `uni-memory` 软链与可识别副本会被 `install -g` / `update -g` / `uninstall -g` 自动清理，`doctor -g` 只做报告；无法识别的目录只告警不删除。Antigravity 的旧目录 `~/.gemini/config/skills` 不在清理范围内。
 
 ---
 
@@ -395,9 +404,9 @@ uni-memory uninstall -g --purge-cli
 </details>
 
 <details>
-<summary><strong>3. Cursor / TRAE / WorkBuddy 为什么推荐再跑一次项目级 <code>uni-memory install</code>？</strong></summary>
+<summary><strong>3. TRAE 为什么推荐再跑一次项目级 <code>uni-memory install</code>？</strong></summary>
 
-这几款 IDE 没有统一的纯文本全局提示词文件，全局接入只会软链 Skill；在项目里跑一次 `uni-memory install` 会生成对应的项目旁挂规则文件（如 `.cursor/rules/uni-memory.mdc`），让对话一开启就自动遵守记忆工作流。
+TRAE 没有统一的纯文本全局提示词文件，全局接入只管技能；在项目里跑一次 `uni-memory install` 会生成对应的项目旁挂规则文件（如 `.trae/rules/uni-memory.md`），让对话一开启就自动遵守记忆工作流。
 
 </details>
 

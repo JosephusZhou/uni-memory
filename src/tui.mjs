@@ -30,7 +30,8 @@ export function confirmAction(question) {
 
 /**
  * 纯 Node 零依赖终端多选器。
- * items: [{ id, label, detail, badge, selected, detected }]
+ * items: [{ id, label, detail, badge, selected, detected, disabled }]
+ * disabled=true 的条目只能浏览、不能勾选（a / d 批量操作也会跳过它们）。
  * 返回选中的 id 数组；用户按 q / Ctrl+C 取消时返回 null。
  */
 export function runMultiSelect({ title, summaryLines = [], items }) {
@@ -42,7 +43,7 @@ export function runMultiSelect({ title, summaryLines = [], items }) {
   }
 
   return new Promise((resolve) => {
-    const selected = new Set(items.filter((i) => i.selected).map((i) => i.id))
+    const selected = new Set(items.filter((i) => i.selected && !i.disabled).map((i) => i.id))
     let cursor = 0
     let renderedLines = 0
     const restoreCursor = () => {
@@ -60,7 +61,7 @@ export function runMultiSelect({ title, summaryLines = [], items }) {
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i]
         const pointer = i === cursor ? ">" : " "
-        const box = selected.has(item.id) ? "[x]" : "[ ]"
+        const box = item.disabled ? "[-]" : selected.has(item.id) ? "[x]" : "[ ]"
         const badge = item.badge ? ` ${item.badge}` : ""
         const detail = item.detail ? `  (${item.detail})` : ""
         lines.push(`${pointer} ${box} ${item.label}${badge}${detail}`)
@@ -103,13 +104,16 @@ export function runMultiSelect({ title, summaryLines = [], items }) {
       }
       if (key.name === "space" || str === " ") {
         const id = items[cursor].id
+        if (items[cursor].disabled) return
         if (selected.has(id)) selected.delete(id)
         else selected.add(id)
         render()
         return
       }
       if (str === "a") {
-        for (const item of items) selected.add(item.id)
+        for (const item of items) {
+          if (!item.disabled) selected.add(item.id)
+        }
         render()
         return
       }
@@ -120,6 +124,7 @@ export function runMultiSelect({ title, summaryLines = [], items }) {
       }
       if (str === "d") {
         selected.clear()
+        // disabled 项的 detected 恒为 false，按 detected 过滤已隐式排除不可选项
         for (const item of items) {
           if (item.detected) selected.add(item.id)
         }

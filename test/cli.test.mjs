@@ -31,6 +31,7 @@ function runBin(args, { cwd = REPO_ROOT, homeDir, expectFail = false } = {}) {
           HOME: homeDir,
           USERPROFILE: homeDir,
           UNI_MEMORY_TEST_HOME: homeDir,
+          UNI_MEMORY_TEST_CLIS: "claude,pi",
           UNI_MEMORY_STORE_DIR: "",
           UNI_MEMORY_HOME: path.join(homeDir, ".local", "share", "uni-memory"),
           UNI_MEMORY_BIN_DIR: path.join(homeDir, ".local", "bin"),

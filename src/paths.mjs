@@ -91,6 +91,22 @@ export function commandExistsInPath(cmd, options = {}) {
   return findCommandsInPath(cmd, { ...options, firstOnly: true }).length > 0
 }
 
+function defaultApplicationsDirs(platform, homeDir) {
+  if (platform !== "win32") return ["/Applications", path.join(homeDir, "Applications")]
+  // Windows 应用不落在统一目录：用户级安装目录、Program Files 与开始菜单快捷方式都要看
+  const dirs = []
+  const push = (base, ...rest) => {
+    if (!base) return
+    dirs.push(rest.length ? path.join(base, ...rest) : base)
+  }
+  push(process.env.LOCALAPPDATA, "Programs")
+  push(process.env.PROGRAMFILES)
+  push(process.env["PROGRAMFILES(X86)"])
+  push(process.env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs")
+  push(process.env.PROGRAMDATA, "Microsoft", "Windows", "Start Menu", "Programs")
+  return [...new Set(dirs)]
+}
+
 export function resolveEnv(options = {}) {
   const homeDir = path.resolve(
     options.homeDir || process.env.UNI_MEMORY_TEST_HOME || process.env.HOME || os.homedir(),
@@ -107,20 +123,29 @@ export function resolveEnv(options = {}) {
   const canonicalGlobalSkillsDir = path.join(homeDir, ".agents", "skills")
   const canonicalGlobalSkillDir = path.join(canonicalGlobalSkillsDir, SKILL_NAME)
 
+  const platform = options.platform || process.platform
+
   // Allow tests to disable host /Applications and PATH scanning
   const isolated = Boolean(options.homeDir || process.env.UNI_MEMORY_TEST_HOME)
+  const testClis = new Set(
+    String(process.env.UNI_MEMORY_TEST_CLIS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  )
   const applicationsDirs =
     options.applicationsDirs !== undefined
       ? options.applicationsDirs
       : isolated
         ? [path.join(homeDir, "Applications")]
-        : ["/Applications", path.join(homeDir, "Applications")]
+        : defaultApplicationsDirs(platform, homeDir)
 
   const commandExists =
     options.commandExists !== undefined
       ? options.commandExists
       : isolated
-        ? () => false
+        ? // 隔离模式下不扫真实 PATH；需要伪造已安装 CLI 的测试用 UNI_MEMORY_TEST_CLIS 指定
+          (cmd) => testClis.has(cmd)
         : commandExistsInPath
 
   const findCommands =
@@ -133,6 +158,7 @@ export function resolveEnv(options = {}) {
   const cliBinPath = path.join(binDir, "uni-memory")
 
   return {
+    platform,
     homeDir,
     cliHome,
     binDir,

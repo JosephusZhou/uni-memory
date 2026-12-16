@@ -2,6 +2,8 @@ import fs from "node:fs"
 import path from "node:path"
 import {
   AGENTS,
+  LEGACY_GLOBAL_SKILL_DIRS,
+  LEGACY_PROJECT_SKILL_DIRS,
   collectGlobalPromptTargets,
   detectHostAgents,
   detectProjectAgents,
@@ -141,6 +143,118 @@ function syncSkillDir(destDir, srcFiles) {
   }
 }
 
+function hasUniMemoryFrontmatterName(text) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
+  if (!match) return false
+  return /^name:\s*uni-memory\s*$/m.test(match[1])
+}
+
+/**
+ * 只按文件清单校验技能副本的形态，一个字节内容都不读：
+ * 仅允许 SKILL.md 与 references/** 下的普通文件（.DS_Store 忽略）。
+ * 出现软链、设备文件或白名单外的条目一律判否，留给人工确认，避免把用户目录当副本删掉；
+ * 目录读不了（权限、并发删除）也按“不可识别”处理，不让扫描把整个命令炸掉。
+ */
+function hasOnlySkillPayload(dir, relBase = "") {
+  let entries
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  for (const entry of entries) {
+    if (entry.name === ".DS_Store") continue
+    const rel = relBase ? `${relBase}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      if (!hasOnlySkillPayload(path.join(dir, entry.name), rel)) return false
+    } else if (!entry.isFile() || (rel !== "SKILL.md" && !rel.startsWith("references/"))) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * 判定真实目录是否为 uni-memory 落下的技能副本：
+ * 仅含 SKILL.md 与 references/**，且 SKILL.md frontmatter 声明 name: uni-memory。
+ */
+export function isRecognizedUniMemoryCopy(dir) {
+  const st = lstatSafe(dir)
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return false
+  if (!hasOnlySkillPayload(dir)) return false
+  // frontmatter 只可能在文件开头，读回来的内容也只匹配头部，不拿用户的大文件去做什么全文扫描
+  const text = readTextIfExists(path.join(dir, "SKILL.md"))
+  return text !== null && hasUniMemoryFrontmatterName(text.slice(0, 2048))
+}
+
+function classifySkillEntry(entryPath, canonicalTarget) {
+  const st = lstatSafe(entryPath)
+  if (!st) return null
+  if (st.isSymbolicLink()) {
+    return isManagedSymlinkTo(entryPath, canonicalTarget) ? "managed-link" : "unrecognized"
+  }
+  if (st.isDirectory()) {
+    return isRecognizedUniMemoryCopy(entryPath) ? "recognized-copy" : "unrecognized"
+  }
+  return "unrecognized"
+}
+
+function collectLegacySkillFindings(baseDir, entries, canonicalTarget, { agentIds = null } = {}) {
+  const findings = []
+  for (const item of entries) {
+    if (agentIds && !item.owners.some((id) => agentIds.has(id))) continue
+    // 整目录软链（如 .trae/skills -> .agents/skills）不能按条目清理，否则会穿透删掉真源
+    const parentDir = path.join(baseDir, item.dir)
+    if (lstatSafe(parentDir)?.isSymbolicLink()) continue
+    const entryPath = path.join(parentDir, SKILL_NAME)
+    const kind = classifySkillEntry(entryPath, canonicalTarget)
+    if (!kind) continue
+    findings.push({
+      path: entryPath,
+      dir: item.dir,
+      owners: [...item.owners],
+      kind,
+      // 收尾边界：只允许清到该 Agent 自己的私有目录（~/.trae-cn 或 <repo>/.trae），再往上不碰
+      stopAt: path.join(baseDir, path.dirname(item.dir)),
+    })
+  }
+  return findings
+}
+
+export function collectGlobalLegacySkillFindings(env, { agentIds = null } = {}) {
+  return collectLegacySkillFindings(env.homeDir, LEGACY_GLOBAL_SKILL_DIRS, env.canonicalGlobalSkillDir, {
+    agentIds,
+  })
+}
+
+export function collectProjectLegacySkillFindings(root, { agentIds = null } = {}) {
+  const canonical = path.join(root, ".agents", "skills", SKILL_NAME)
+  return collectLegacySkillFindings(root, LEGACY_PROJECT_SKILL_DIRS, canonical, { agentIds })
+}
+
+function buildLegacySkillCleanupOps(findings, { stopAt = null } = {}) {
+  const ops = []
+  const warnings = []
+  for (const finding of findings) {
+    if (finding.kind === "managed-link" || finding.kind === "recognized-copy") {
+      ops.push({
+        op: "-",
+        target: finding.path,
+        label: `清理遗留技能${finding.kind === "managed-link" ? "软链" : "副本"}（${finding.dir}）`,
+        apply: () => {
+          if (finding.kind === "managed-link") removeLinkSafe(finding.path)
+          else fs.rmSync(finding.path, { recursive: true, force: true })
+          const boundary = finding.stopAt || stopAt
+          if (boundary) removeEmptyParentIfSafe(path.dirname(finding.path), boundary)
+        },
+      })
+    } else {
+      warnings.push(`保留 ${finding.path}：未识别为 uni-memory 托管的技能条目（请手动确认后处理）`)
+    }
+  }
+  return { ops, warnings }
+}
+
 function writeFileEnsureDir(file, content) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, content, "utf8")
@@ -249,14 +363,22 @@ export function inspectGlobalState(env) {
       }
     }
 
-    const installed = agent.universalGlobalSkill
-      ? canonicalExists && (promptStatus === "current" || promptStatus === "outdated")
+    // 已接入 = 本机确实装了这款工具（CLI 或应用）且 uni-memory 资产已就位。
+    // 原生 Agent 还要满足（无全局提示词文件 或 提示词块已存在），
+    // 否则从未选过的 Agent 会被误判为已接入，进而被 update -g 写入提示词块
+    const wired = agent.universalGlobalSkill
+      ? canonicalExists && (!promptPath || promptStatus === "current" || promptStatus === "outdated")
       : skillStatus === "linked" || skillStatus === "broken"
+    const installed = detected && wired
 
     return {
       id: agent.id,
       name: agent.name,
+      // detected 表示本机已安装该工具（PATH 中的 CLI 或已安装应用），不代表已接入 uni-memory
       detected,
+      // wired 只看「uni-memory 资产是否已就位」，不看能不能检测到工具。
+      // 刷新链路（update -g / --refresh）一律用它，避免工具装在非常规路径时资产再也刷不新
+      wired,
       installed,
       universalGlobalSkill: agent.universalGlobalSkill,
       linkPath,
@@ -275,6 +397,7 @@ export function inspectGlobalState(env) {
     cliHomeExists: fs.existsSync(env.cliHome),
     agents,
     installedAgentIds: agents.filter((a) => a.installed).map((a) => a.id),
+    wiredAgentIds: agents.filter((a) => a.wired).map((a) => a.id),
     detectedAgentIds: agents.filter((a) => a.detected).map((a) => a.id),
   }
 }
@@ -372,8 +495,10 @@ export function installGlobal({
   }
 
   // 4. 清理本次交互中被取消勾选的 Agent（软链 + 不再被任何保留 Agent 引用的提示词块）
+  // 用 wiredAgentIds 而不是 installedAgentIds：判断“还有谁在用这个共用提示词文件”只看资产在不在，
+  // 否则一个检测不到但确实接入过的 Agent 会被当成不存在，连带误删它和别人共用的提示词块
   const activeAgentsAfter = new Set([
-    ...state.installedAgentIds.filter((id) => !removedAgentIds.includes(id)),
+    ...state.wiredAgentIds.filter((id) => !removedAgentIds.includes(id)),
     ...selectedSet,
   ])
   const stillReferencedPrompts = collectGlobalPromptTargets([...activeAgentsAfter], env)
@@ -418,6 +543,11 @@ export function installGlobal({
     warnings.push(...cleanup.warnings)
   }
 
+  // 6. 清理不再用于分发的私有技能目录（已改为原生读取公共目录的 Agent）
+  const legacySkillCleanup = buildLegacySkillCleanupOps(collectGlobalLegacySkillFindings(env))
+  ops.push(...legacySkillCleanup.ops)
+  warnings.push(...legacySkillCleanup.warnings)
+
   let applied = 0
   if (!dryRun) {
     for (const item of ops) {
@@ -451,9 +581,10 @@ export function uninstallGlobal({
   const notes = []
 
   // 计算卸载后仍然保留接入的 Agent，确保共用提示词文件（如 ~/.gemini/GEMINI.md）不被误删
+  // 同样用 wiredAgentIds：资产的引用关系与“能不能检测到工具”无关
   const remainingIds = fullUninstall
     ? []
-    : state.installedAgentIds.filter((id) => !targetSet.has(id))
+    : state.wiredAgentIds.filter((id) => !targetSet.has(id))
   const remainingPromptFiles = collectGlobalPromptTargets(remainingIds, env)
 
   // 1. 移除单技能软链（仅删除确认指向真源的软链）
@@ -494,6 +625,13 @@ export function uninstallGlobal({
       },
     })
   }
+
+  // 2.5 清理不再用于分发的私有技能目录（全量卸载清全部，按 Agent 卸载只清目标 Agent 归属的目录）
+  const legacySkillCleanup = buildLegacySkillCleanupOps(
+    collectGlobalLegacySkillFindings(env, { agentIds: fullUninstall ? null : targetSet }),
+  )
+  ops.push(...legacySkillCleanup.ops)
+  warnings.push(...legacySkillCleanup.warnings)
 
   // 3. 全量全局卸载时删除真源 ~/.agents/skills/uni-memory
   if (fullUninstall && lstatSafe(env.canonicalGlobalSkillDir)) {
@@ -640,6 +778,29 @@ export function doctorGlobal(env, { repoDir, entryScript, platform = process.pla
   }
 
   for (const a of state.agents) {
+    if (!a.detected) {
+      // 工具已卸载：残留只报警不自动删，避免误删“只是装在非常规路径”的接入
+      const residue = []
+      if (a.linkPath && lstatSafe(a.linkPath)) residue.push(a.linkPath)
+      if (a.promptPath) {
+        const text = readTextIfExists(a.promptPath)
+        if (text !== null && hasManagedBlock(text)) residue.push(a.promptPath)
+      }
+      if (!residue.length) continue
+      if (a.promptStatus === "outdated") {
+        // 检测不到工具不等于没接入：提示词块过旧仍然要修，不能把“该升级”误诊成“该删掉”
+        const reason = a.promptVersion !== BLOCK_VERSION ? `版本过旧（v${a.promptVersion}）` : "内容已过旧"
+        problems.push(
+          `${a.name} 本机未检测到 CLI 或应用，但全局提示词块${reason}：${a.promptPath}（运行 uni-memory update -g 升级，或 uninstall -g --agents ${a.id} 清理）`,
+        )
+      } else {
+        warnings.push(
+          `${a.name} 本机未安装（未检测到 CLI 或应用），但存在 uni-memory 残留：${residue.join("、")}（确认已卸载后可运行 uni-memory uninstall -g --agents ${a.id} 清理）`,
+        )
+      }
+      continue
+    }
+
     if (a.skillStatus === "broken") {
       problems.push(`${a.name} 软链已断链：${a.linkPath}（运行 uni-memory install -g --refresh 修复）`)
     } else if (a.skillStatus === "conflict") {
@@ -655,6 +816,14 @@ export function doctorGlobal(env, { repoDir, entryScript, platform = process.pla
       } else if (a.installed && a.promptStatus === "missing") {
         problems.push(`${a.name} 已接入但全局提示词缺少 uni-memory 块：${a.promptPath}`)
       }
+    }
+  }
+
+  for (const finding of collectGlobalLegacySkillFindings(env)) {
+    if (finding.kind === "unrecognized") {
+      warnings.push(`发现遗留私有技能条目（需人工处理）：${finding.path}`)
+    } else {
+      warnings.push(`发现遗留私有技能条目（可自动清理）：${finding.path}（运行 uni-memory update -g 清理）`)
     }
   }
 
@@ -691,11 +860,17 @@ function detectLegacyProjectArtifacts(projectRoot) {
   }
 
   // 检查各 Agent 项目级 skills 目录下的 uni-memory 或指向 .agents/skills 的旧整目录软链
+  // （现行布局仅 claude-code / workbuddy，其余来自不再用于分发的遗留目录清单）
   const seenSkillDirs = new Set()
-  for (const agent of AGENTS) {
-    if (!agent.projectSkillsDir || seenSkillDirs.has(agent.projectSkillsDir)) continue
-    seenSkillDirs.add(agent.projectSkillsDir)
-    const dir = path.join(projectRoot, agent.projectSkillsDir)
+  const legacySkillDirs = new Set(LEGACY_PROJECT_SKILL_DIRS.map((item) => item.dir))
+  const skillDirs = [
+    ...AGENTS.filter((a) => a.projectSkillsDir).map((a) => a.projectSkillsDir),
+    ...LEGACY_PROJECT_SKILL_DIRS.map((item) => item.dir),
+  ]
+  for (const relDir of skillDirs) {
+    if (seenSkillDirs.has(relDir)) continue
+    seenSkillDirs.add(relDir)
+    const dir = path.join(projectRoot, relDir)
     const st = lstatSafe(dir)
     if (!st) continue
     if (st.isSymbolicLink()) {
@@ -706,7 +881,8 @@ function detectLegacyProjectArtifacts(projectRoot) {
     } else if (st.isDirectory()) {
       const entry = path.join(dir, SKILL_NAME)
       if (lstatSafe(entry)) {
-        findings.push({ kind: "agent-project-skill", path: entry })
+        // 标记来源：遗留目录的条目由遗留清理专用提示统一报告，避免同一路径两条互相矛盾的建议
+        findings.push({ kind: "agent-project-skill", path: entry, fromLegacyDir: legacySkillDirs.has(relDir) })
       }
     }
   }
@@ -900,6 +1076,13 @@ export function installProject({
     warnings.push(...cleanup.warnings)
   }
 
+  // 5. 清理不再用于分发的项目级私有技能目录
+  const legacySkillCleanup = buildLegacySkillCleanupOps(collectProjectLegacySkillFindings(root), {
+    stopAt: root,
+  })
+  ops.push(...legacySkillCleanup.ops)
+  warnings.push(...legacySkillCleanup.warnings)
+
   let applied = 0
   if (!dryRun) {
     for (const item of ops) {
@@ -1023,6 +1206,13 @@ export function updateProject({
     warnings.push(...cleanup.warnings)
   }
 
+  // 6. 清理不再用于分发的项目级私有技能目录
+  const legacySkillCleanup = buildLegacySkillCleanupOps(collectProjectLegacySkillFindings(root), {
+    stopAt: root,
+  })
+  extraOps.push(...legacySkillCleanup.ops)
+  warnings.push(...legacySkillCleanup.warnings)
+
   let extraApplied = 0
   if (!dryRun) {
     for (const item of extraOps) {
@@ -1131,37 +1321,32 @@ export function uninstallProject({
     if (isLegacyHookArtifactKind(item.kind)) {
       continue
     } else if (item.kind === "agent-project-skill") {
-      const st = lstatSafe(item.path)
-      if (!st) continue
-      if (st.isSymbolicLink()) {
-        if (isManagedSymlinkTo(item.path, localCanonicalSkill)) {
-          ops.push({
-            op: "-",
-            target: item.path,
-            label: `删除项目级技能软链（${path.relative(root, item.path)}）`,
-            apply: () => {
-              removeLinkSafe(item.path)
-              removeEmptyParentIfSafe(path.dirname(item.path), root)
-            },
-          })
-        } else {
-          warnings.push(`保留 ${path.relative(root, item.path)}：软链未指向 .agents/skills/uni-memory`)
-        }
+      const entryKind = classifySkillEntry(item.path, localCanonicalSkill)
+      if (!entryKind) continue
+      if (entryKind === "managed-link") {
+        ops.push({
+          op: "-",
+          target: item.path,
+          label: `删除项目级技能软链（${path.relative(root, item.path)}）`,
+          apply: () => {
+            removeLinkSafe(item.path)
+            removeEmptyParentIfSafe(path.dirname(item.path), root)
+          },
+        })
+      } else if (entryKind === "recognized-copy") {
+        ops.push({
+          op: "-",
+          target: item.path,
+          label: `删除项目级技能副本（${path.relative(root, item.path)}）`,
+          apply: () => {
+            fs.rmSync(item.path, { recursive: true, force: true })
+            removeEmptyParentIfSafe(path.dirname(item.path), root)
+          },
+        })
+      } else if (lstatSafe(item.path)?.isSymbolicLink()) {
+        warnings.push(`保留 ${path.relative(root, item.path)}：软链未指向 .agents/skills/uni-memory`)
       } else {
-        const skillMd = readTextIfExists(path.join(item.path, "SKILL.md")) || ""
-        if (/^name:\s*uni-memory\s*$/m.test(skillMd)) {
-          ops.push({
-            op: "-",
-            target: item.path,
-            label: `删除项目级技能副本（${path.relative(root, item.path)}）`,
-            apply: () => {
-              fs.rmSync(item.path, { recursive: true, force: true })
-              removeEmptyParentIfSafe(path.dirname(item.path), root)
-            },
-          })
-        } else {
-          warnings.push(`保留 ${path.relative(root, item.path)}：未识别为 uni-memory 托管技能目录`)
-        }
+        warnings.push(`保留 ${path.relative(root, item.path)}：未识别为 uni-memory 托管技能目录`)
       }
     } else if (item.kind === "legacy-dir-symlink") {
       if (otherSkillsRemain) {
@@ -1266,10 +1451,23 @@ export function doctorProject(projectRoot, env, options = {}) {
           `发现旧版 v1 插件/Hook 遗留（可能导致 Claude Code 出现 Stop hook 误报）：${rel}（运行 uni-memory update 自动清理）`,
         )
       }
-    } else if ((item.kind === "project-skill" || item.kind === "agent-project-skill") && globalState.canonicalExists) {
+    } else if (
+      (item.kind === "project-skill" || item.kind === "agent-project-skill") &&
+      !item.fromLegacyDir &&
+      globalState.canonicalExists
+    ) {
       warnings.push(`项目内存在本地 Skill（${rel}），与全局 Skill 重复（建议运行 uni-memory uninstall --yes 清理旧版项目技能）`)
     }
   }
+  for (const finding of collectProjectLegacySkillFindings(root)) {
+    const rel = path.relative(root, finding.path)
+    if (finding.kind === "unrecognized") {
+      warnings.push(`发现遗留项目级私有技能条目（需人工处理）：${rel}`)
+    } else {
+      warnings.push(`发现遗留项目级私有技能条目（可自动清理）：${rel}（运行 uni-memory update 清理）`)
+    }
+  }
+
   warnings.push(...collectGlobalLegacyHookWarnings(resolvedEnv, globalState.canonicalExists))
 
   // 检查已有项目 AGENTS.md 规则块与旁挂规则版本/内容
@@ -1454,7 +1652,7 @@ export async function runInstallerCommand(command, rawArgs = [], options = {}) {
     }
     console.log(`全局 Skill 真源：${state.canonicalSkillDir}（${state.canonicalExists ? (state.canonicalInSync ? "最新" : "需刷新") : "未安装"}）\n`)
     for (const a of state.agents) {
-      const det = a.detected ? "已检测" : "未检测"
+      const det = a.detected ? "已安装" : "未安装"
       const inst = a.installed ? "已接入" : "未接入"
       const skill = a.universalGlobalSkill ? "原生(~/.agents)" : a.skillStatus
       const prompt = a.promptPath ? a.promptStatus : "无全局文件"
@@ -1508,7 +1706,9 @@ export async function runInstallerCommand(command, rawArgs = [], options = {}) {
         console.log("ℹ 尚未进行全局安装，请先运行 `uni-memory install -g`。")
         return
       }
-      const res = installGlobal({ env, agentIds: state.installedAgentIds, dryRun, force })
+      // 刷新 / 升级只看「资产已就位」，不看能不能检测到工具：
+      // CLI 不在当前 shell 的 PATH、应用装在非常规位置时，已写好的提示词块也必须能刷到新版本
+      const res = installGlobal({ env, agentIds: state.wiredAgentIds, dryRun, force })
       printOps(res.ops)
       printWarningsAndNotes(res.warnings, res.notes)
       if (dryRun) console.log(`\n干跑：${res.changedCount} 处待更新`)
@@ -1534,15 +1734,33 @@ export async function runInstallerCommand(command, rawArgs = [], options = {}) {
       const state = inspectGlobalState(env)
       let selectedIds
       let removedIds = []
+      const preWarnings = []
 
       if (flags.refresh) {
-        selectedIds = state.installedAgentIds
+        selectedIds = state.wiredAgentIds
       } else if (agentsSpec) {
-        selectedIds = resolveAgentSelection(agentsSpec, state.detectedAgentIds)
+        const spec = String(agentsSpec).trim().toLowerCase()
+        selectedIds = resolveAgentSelection(agentsSpec, state.detectedAgentIds, { allMeansDetected: true })
+        const detectedSet = new Set(state.detectedAgentIds)
+        if (spec === "all") {
+          const skipped = state.agents.filter((a) => !a.detected).map((a) => a.id)
+          if (skipped.length) {
+            preWarnings.push(`--agents all 仅覆盖本机已安装的 Agent，未安装已跳过：${skipped.join("、")}`)
+          }
+        } else if (spec !== "auto" && spec !== "none") {
+          // 显式点名不拦截：给装在非常规路径（PATH 里没有、免安装版）的用户留逃生舱
+          for (const id of selectedIds) {
+            if (detectedSet.has(id)) continue
+            const name = getAgent(id)?.name || id
+            preWarnings.push(
+              `${name}（${id}）本机未检测到 CLI 或应用，仍按你的指定执行；若它确实没装，写入的文件不会被任何工具读取`,
+            )
+          }
+        }
       } else if (isTTY) {
         const installedSet = new Set(state.installedAgentIds)
         const items = state.agents.map((a) => {
-          const badge = a.installed ? "[已接入]" : a.detected ? "[新检测]" : "[未检测]"
+          const badge = !a.detected ? "[未安装]" : a.installed ? "[已接入]" : "[新检测]"
           const detail = [
             a.universalGlobalSkill ? "原生读 ~/.agents/skills" : a.linkPath?.replace(env.homeDir, "~"),
             a.promptPath ? a.promptPath.replace(env.homeDir, "~") : "无全局规则文件",
@@ -1553,12 +1771,13 @@ export async function runInstallerCommand(command, rawArgs = [], options = {}) {
             badge,
             detail,
             detected: a.detected,
-            selected: a.installed || a.detected,
+            disabled: !a.detected,
+            selected: a.detected,
           }
         })
         const summaryLines = [
           `全局 Skill 真源：${state.canonicalExists ? (state.canonicalInSync ? "已安装（最新）" : "已安装（可刷新）") : "首次安装"}`,
-          `当前状态：已接入 ${state.installedAgentIds.length} 个 · 新检测到 ${state.agents.filter((a) => a.detected && !a.installed).length} 个`,
+          `当前状态：已接入 ${state.installedAgentIds.length} 个 · 新检测到 ${state.agents.filter((a) => a.detected && !a.installed).length} 个 · 未安装 ${state.agents.filter((a) => !a.detected).length} 个（不可选）`,
         ]
         const picked = await runMultiSelect({
           title: "uni-memory 全局安装（install -g）",
@@ -1574,13 +1793,13 @@ export async function runInstallerCommand(command, rawArgs = [], options = {}) {
         removedIds = [...installedSet].filter((id) => !pickedSet.has(id))
       } else {
         selectedIds = state.installedAgentIds.length
-          ? [...new Set([...state.installedAgentIds, ...state.detectedAgentIds])]
+          ? [...new Set([...state.wiredAgentIds, ...state.detectedAgentIds])]
           : state.detectedAgentIds
       }
 
       const res = installGlobal({ env, agentIds: selectedIds, removedAgentIds: removedIds, dryRun, force })
       printOps(res.ops)
-      printWarningsAndNotes(res.warnings, res.notes)
+      printWarningsAndNotes([...preWarnings, ...res.warnings], res.notes)
       if (dryRun) {
         console.log(`\n干跑：${res.changedCount} 处待改动（去掉 --dry-run 并加 --yes 落盘）`)
       } else {

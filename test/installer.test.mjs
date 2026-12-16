@@ -8,18 +8,26 @@ import { afterEach, describe, it } from "node:test"
 
 import {
   AGENTS,
+  LEGACY_GLOBAL_SKILL_DIRS,
+  LEGACY_PROJECT_SKILL_DIRS,
+  REMOVED_AGENT_IDS,
   collectGlobalPromptTargets,
+  detectHostAgent,
   detectHostAgents,
   detectProjectAgents,
+  getAgent,
   resolveAgentSelection,
 } from "../src/agents.mjs"
 import {
+  collectGlobalLegacySkillFindings,
+  collectProjectLegacySkillFindings,
   createDirLink,
   doctorGlobal,
   doctorProject,
   inspectGlobalState,
   installGlobal,
   installProject,
+  isRecognizedUniMemoryCopy,
   uninstallGlobal,
   uninstallProject,
   updateProject,
@@ -51,41 +59,87 @@ afterEach(() => {
   }
 })
 
+/**
+ * 构造一个“本机装了哪些 Agent”可控的 env：CLI 走 commandExists 白名单，应用走 home/Applications 下的假 .app 目录。
+ */
+function makeHostEnv(home, { clis = [], apps = [], platform } = {}) {
+  const appsDir = path.join(home, "Applications")
+  fs.mkdirSync(appsDir, { recursive: true })
+  for (const app of apps) fs.mkdirSync(path.join(appsDir, app), { recursive: true })
+  const cliSet = new Set(clis)
+  return resolveEnv({
+    homeDir: home,
+    platform,
+    applicationsDirs: [appsDir],
+    commandExists: (cmd) => cliSet.has(cmd),
+  })
+}
+
 describe("Group 3: agents 注册表与 prompt-block 标记块", () => {
-  it("包含 14 款 Agent，正确区分 universal 全局技能与单技能软链，并对共用 GEMINI.md 去重", () => {
-    assert.equal(AGENTS.length, 14)
+  it("包含 13 款 Agent，仅 Claude Code 与 WorkBuddy 两版建单技能软链，遗留清单与已移除 Agent 清单齐备", () => {
+    assert.equal(AGENTS.length, 13)
 
     const home = makeTempDir("um-home-")
-    fs.mkdirSync(path.join(home, ".claude"), { recursive: true })
-    fs.mkdirSync(path.join(home, ".pi"), { recursive: true })
-    fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true })
+    // 残留配置目录不能当作安装证据：qoder-cn / gemini 目录都在，但既无 CLI 也无应用
     fs.mkdirSync(path.join(home, ".qoder-cn"), { recursive: true })
+    fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true })
 
-    const env = resolveEnv({
-      homeDir: home,
-      commandExists: (cmd) => cmd === "gemini",
-    })
+    const env = makeHostEnv(home, { clis: ["pi", "mcode", "agy"], apps: ["Claude.app"] })
     const detected = detectHostAgents(env)
-    assert.deepEqual(new Set(detected), new Set(["claude-code", "pi", "antigravity", "gemini-cli", "qoder-cn"]))
+    assert.deepEqual(new Set(detected), new Set(["claude-code", "pi", "antigravity", "minimax-code"]))
 
-    // antigravity 与 gemini-cli 共用 ~/.gemini/GEMINI.md，应去重为一条记录且保留两个引用方
-    const promptTargets = collectGlobalPromptTargets(["antigravity", "gemini-cli", "cursor"], env)
-    const geminiFile = path.join(home, ".gemini", "GEMINI.md")
-    assert.equal(promptTargets.size, 1)
-    assert.deepEqual(promptTargets.get(geminiFile), ["antigravity", "gemini-cli"])
+    // 仅 Claude Code 与 WorkBuddy（国内版 / 国际版）需要私有目录软链（全局与项目级都是）
+    assert.deepEqual(
+      AGENTS.filter((a) => !a.universalGlobalSkill).map((a) => a.id),
+      ["claude-code", "workbuddy", "workbuddy-ai"],
+    )
+    assert.deepEqual(
+      AGENTS.filter((a) => a.projectSkillsDir).map((a) => a.id),
+      ["claude-code", "workbuddy", "workbuddy-ai"],
+    )
+    assert.equal(AGENTS.find((a) => a.id === "minimax-code")?.globalPromptFile, ".minimax/AGENTS.md")
 
-    // resolveAgentSelection 支持 auto / all / none / 列表及非法 ID 校验
+    // 遗留清单与注册表解耦，只覆盖已改为原生读取的 Agent，且不含现行布局
+    assert.deepEqual(
+      LEGACY_GLOBAL_SKILL_DIRS.map((item) => item.dir),
+      [".config/opencode/skills", ".qoder-cn/skills", ".qoder/skills", ".trae-cn/skills", ".trae/skills"],
+    )
+    assert.deepEqual(
+      LEGACY_PROJECT_SKILL_DIRS.map((item) => item.dir),
+      [".opencode/skills", ".qoder/skills", ".trae/skills"],
+    )
+    assert.deepEqual(REMOVED_AGENT_IDS, ["omo", "gemini-cli", "cursor"])
+    for (const item of [...LEGACY_GLOBAL_SKILL_DIRS, ...LEGACY_PROJECT_SKILL_DIRS]) {
+      assert.notEqual(item.dir, ".claude/skills")
+      assert.notEqual(item.dir, ".workbuddy/skills")
+    }
+
+    // antigravity 使用 ~/.gemini/AGENTS.md
+    const promptTargets = collectGlobalPromptTargets(["antigravity", "codex"], env)
+    assert.equal(promptTargets.size, 2)
+    assert.deepEqual(promptTargets.get(path.join(home, ".gemini", "AGENTS.md")), ["antigravity"])
+
+    // resolveAgentSelection 支持 auto / all / none / 列表、非法 ID 与已移除 ID 校验
     assert.deepEqual(resolveAgentSelection("auto", ["pi"]), ["pi"])
-    assert.equal(resolveAgentSelection("all", []).length, 14)
+    assert.equal(resolveAgentSelection("all", []).length, 13)
     assert.deepEqual(resolveAgentSelection("none", ["pi"]), [])
     assert.deepEqual(resolveAgentSelection("claude-code,pi,claude-code", []), ["claude-code", "pi"])
     assert.throws(() => resolveAgentSelection("unknown-agent", []), /未知 Agent ID/)
+    assert.throws(() => resolveAgentSelection("cursor", []), /已不再支持/)
+    assert.throws(() => resolveAgentSelection("gemini-cli,omo", []), /已不再支持/)
+    // 关键字 auto / all / none 大小写不敏感，Agent ID 仍严格区分大小写
+    assert.equal(resolveAgentSelection("ALL", []).length, 13)
+    assert.deepEqual(resolveAgentSelection("Auto", ["pi"]), ["pi"])
+    assert.deepEqual(resolveAgentSelection("  None  ", ["pi"]), [])
+    assert.equal(resolveAgentSelection("all", ["pi"], { allMeansDetected: true }).length, 1)
+    // 卸载场景 all = 全部注册 Agent；安装场景 all 只取本机已安装的
+    assert.deepEqual(resolveAgentSelection("all", ["pi"], { allMeansDetected: true }), ["pi"])
 
-    // 项目级探测
+    // 项目级探测（cursor 已移除，.cursor 不再是任何 Agent 的项目标记）
     const proj = makeTempDir("um-proj-")
     fs.mkdirSync(path.join(proj, ".cursor"), { recursive: true })
     fs.writeFileSync(path.join(proj, "CLAUDE.md"), "# claude\n", "utf8")
-    assert.deepEqual(new Set(detectProjectAgents(proj)), new Set(["claude-code", "cursor"]))
+    assert.deepEqual(new Set(detectProjectAgents(proj)), new Set(["claude-code"]))
   })
 
   it("commandExistsInPath 在 win32 下按 PATHEXT 探测可执行文件，resolveEnv 暴露多 shim 路径", () => {
@@ -183,7 +237,7 @@ describe("Group 3: agents 注册表与 prompt-block 标记块", () => {
 })
 
 describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / doctor -g / uninstall -g）", () => {
-  it("全新全局安装：单技能软链、universal 免重复软链、保护已有用户技能、二次运行完全幂等", () => {
+  it("全新全局安装：仅 Claude Code 与 WorkBuddy 建单技能软链，原生 Agent 不建链，保护已有用户技能且二次运行完全幂等", () => {
     const home = makeTempDir("um-g-home-")
     const env = resolveEnv({ homeDir: home })
 
@@ -193,40 +247,52 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     fs.writeFileSync(path.join(otherSkillDir, "SKILL.md"), "# pua\n", "utf8")
     fs.writeFileSync(path.join(home, ".claude", "CLAUDE.md"), "# User Global Rules\n", "utf8")
 
+    const agentIds = [
+      "claude-code",
+      "codex",
+      "pi",
+      "antigravity",
+      "qoder-cn",
+      "trae-cn",
+      "workbuddy",
+      "workbuddy-ai",
+      "minimax-code",
+    ]
+
     // dry-run 绝不落盘
-    const dry = installGlobal({
-      env,
-      agentIds: ["claude-code", "codex", "pi", "antigravity", "qoder-cn", "cursor"],
-      dryRun: true,
-    })
+    const dry = installGlobal({ env, agentIds, dryRun: true })
     assert.ok(dry.changedCount > 0)
     assert.equal(dry.applied, 0)
     assert.equal(fs.existsSync(env.canonicalGlobalSkillDir), false)
 
     // 正式安装
-    const res = installGlobal({
-      env,
-      agentIds: ["claude-code", "codex", "pi", "antigravity", "qoder-cn", "cursor"],
-    })
+    const res = installGlobal({ env, agentIds })
     assert.ok(res.applied > 0)
     assert.equal(fs.existsSync(path.join(env.canonicalGlobalSkillDir, "SKILL.md")), true)
     assert.equal(fs.existsSync(path.join(env.canonicalGlobalSkillDir, "references", "writing-guide.md")), true)
 
-    // 非 universal Agent 建立单技能软链
+    // 仅 Claude Code 与 WorkBuddy 两版建立单技能软链
     for (const rel of [
       ".claude/skills/uni-memory",
-      ".gemini/config/skills/uni-memory",
-      ".qoder-cn/skills/uni-memory",
-      ".cursor/skills/uni-memory",
+      ".workbuddy/skills/uni-memory",
+      ".workbuddy-ai/skills/uni-memory",
     ]) {
       const p = path.join(home, rel)
       assert.equal(fs.lstatSync(p).isSymbolicLink(), true, `${rel} 应为软链`)
       assert.equal(fs.existsSync(path.join(p, "SKILL.md")), true)
     }
 
-    // universal Agent（codex / pi）不建重复软链
-    assert.equal(fs.existsSync(path.join(home, ".codex", "skills", "uni-memory")), false)
-    assert.equal(fs.existsSync(path.join(home, ".pi", "agent", "skills", "uni-memory")), false)
+    // 原生读取公共目录的 Agent 不建立任何私有链
+    for (const rel of [
+      ".codex/skills/uni-memory",
+      ".config/opencode/skills/uni-memory",
+      ".gemini/config/skills/uni-memory",
+      ".qoder-cn/skills/uni-memory",
+      ".trae-cn/skills/uni-memory",
+      ".minimax/skills/uni-memory",
+    ]) {
+      assert.equal(fs.existsSync(path.join(home, rel)), false, `${rel} 不应存在`)
+    }
 
     // 其他用户技能完好无损
     assert.equal(fs.existsSync(path.join(otherSkillDir, "SKILL.md")), true)
@@ -238,14 +304,14 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     assert.match(claudeMd, /uni-memory status --check/)
     assert.match(claudeMd, /docs\/memory\//)
 
-    // Cursor 无全局纯文本规则文件，给出提示
-    assert.ok(res.notes.some((n) => n.includes("Cursor")))
+    // MiniMax Code 写入 ~/.minimax/AGENTS.md 托管块
+    assert.equal(hasManagedBlock(fs.readFileSync(path.join(home, ".minimax", "AGENTS.md"), "utf8")), true)
+
+    // TRAE CN 无全局纯文本规则文件，给出提示
+    assert.ok(res.notes.some((n) => n.includes("TRAE CN")))
 
     // 二次运行完全幂等（0 改动）
-    const again = installGlobal({
-      env,
-      agentIds: ["claude-code", "codex", "pi", "antigravity", "qoder-cn", "cursor"],
-    })
+    const again = installGlobal({ env, agentIds })
     assert.equal(again.changedCount, 0)
     assert.equal(again.applied, 0)
 
@@ -254,19 +320,16 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     assert.equal(doc.ok, true, doc.problems.join("; "))
   })
 
-  it("保护非托管同名目录（非 --force 跳过告警，--force 替换）；共用 GEMINI.md 引用计数安全移除", () => {
+  it("保护非托管同名目录（非 --force 跳过告警，--force 替换），doctor -g 报告冲突", () => {
     const home = makeTempDir("um-g-conflict-")
-    const env = resolveEnv({ homeDir: home })
+    const env = makeHostEnv(home, { clis: ["claude"] })
 
     // 在 ~/.claude/skills/uni-memory 放置一个用户自己的实体目录
     const foreignDir = path.join(home, ".claude", "skills", "uni-memory")
     fs.mkdirSync(foreignDir, { recursive: true })
     fs.writeFileSync(path.join(foreignDir, "custom.txt"), "user-owned", "utf8")
 
-    const res = installGlobal({
-      env,
-      agentIds: ["claude-code", "antigravity", "gemini-cli"],
-    })
+    const res = installGlobal({ env, agentIds: ["claude-code", "antigravity"] })
     assert.ok(res.warnings.some((w) => w.includes("非 uni-memory 托管")))
     assert.equal(fs.lstatSync(foreignDir).isSymbolicLink(), false)
     assert.equal(fs.readFileSync(path.join(foreignDir, "custom.txt"), "utf8"), "user-owned")
@@ -276,23 +339,135 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     assert.equal(docConflict.ok, false)
     assert.ok(docConflict.problems.some((p) => p.includes("非托管目录占用")))
 
-    // 取消勾选 gemini-cli 但保留 antigravity：~/.gemini/GEMINI.md 标记块必须保留
-    installGlobal({
-      env,
-      agentIds: ["antigravity"],
-      removedAgentIds: ["gemini-cli"],
-    })
-    assert.equal(fs.existsSync(path.join(home, ".gemini", "skills", "uni-memory")), false)
-    assert.equal(hasManagedBlock(fs.readFileSync(path.join(home, ".gemini", "GEMINI.md"), "utf8")), true)
-
     // --force 可强制替换为软链
     installGlobal({ env, agentIds: ["claude-code"], force: true })
     assert.equal(fs.lstatSync(foreignDir).isSymbolicLink(), true)
   })
 
+  it("遗留私有技能条目：软链与可识别副本自动清理，未识别目录保留并告警，dry-run 只预览且二次运行零改动", () => {
+    const home = makeTempDir("um-g-legacy-")
+    const env = resolveEnv({ homeDir: home })
+    installGlobal({ env, agentIds: ["claude-code"] })
+
+    // 1) 遗留托管软链（qoder-cn）
+    const linkPath = path.join(home, ".qoder-cn", "skills", "uni-memory")
+    fs.mkdirSync(path.dirname(linkPath), { recursive: true })
+    fs.symlinkSync(env.canonicalGlobalSkillDir, linkPath, "dir")
+
+    // 2) 可识别副本（trae-cn）：仅 SKILL.md + references/，frontmatter name: uni-memory
+    const copyDir = path.join(home, ".trae-cn", "skills", "uni-memory")
+    fs.mkdirSync(path.join(copyDir, "references"), { recursive: true })
+    fs.writeFileSync(path.join(copyDir, "SKILL.md"), "---\nname: uni-memory\ndescription: old\n---\n\n# old\n", "utf8")
+    fs.writeFileSync(path.join(copyDir, "references", "writing-guide.md"), "# old\n", "utf8")
+
+    // 3) 含多余文件的未识别目录（.qoder/skills）
+    const foreignDir = path.join(home, ".qoder", "skills", "uni-memory")
+    fs.mkdirSync(foreignDir, { recursive: true })
+    fs.writeFileSync(path.join(foreignDir, "SKILL.md"), "---\nname: uni-memory\n---\n", "utf8")
+    fs.writeFileSync(path.join(foreignDir, "custom.txt"), "user-owned", "utf8")
+
+    // 4) frontmatter 不符的未识别目录（.trae/skills）
+    const wrongNameDir = path.join(home, ".trae", "skills", "uni-memory")
+    fs.mkdirSync(wrongNameDir, { recursive: true })
+    fs.writeFileSync(path.join(wrongNameDir, "SKILL.md"), "---\nname: other-skill\n---\n", "utf8")
+
+    assert.equal(isRecognizedUniMemoryCopy(copyDir), true)
+    assert.equal(isRecognizedUniMemoryCopy(foreignDir), false)
+    assert.equal(isRecognizedUniMemoryCopy(wrongNameDir), false)
+
+    assert.deepEqual(
+      new Map(collectGlobalLegacySkillFindings(env).map((f) => [f.dir, f.kind])),
+      new Map([
+        [".qoder-cn/skills", "managed-link"],
+        [".trae-cn/skills", "recognized-copy"],
+        [".qoder/skills", "unrecognized"],
+        [".trae/skills", "unrecognized"],
+      ]),
+    )
+
+    // doctor -g 只报告不落盘，并区分可自动清理与需人工处理
+    const docBefore = doctorGlobal(env)
+    assert.ok(docBefore.warnings.some((w) => w.includes("可自动清理") && w.includes(".qoder-cn")))
+    assert.ok(docBefore.warnings.some((w) => w.includes("需人工处理") && w.includes(".qoder")))
+    assert.equal(fs.existsSync(linkPath), true)
+    assert.equal(fs.existsSync(copyDir), true)
+
+    // dry-run 只预览不改盘
+    const dry = installGlobal({ env, agentIds: ["claude-code"], dryRun: true })
+    assert.ok(dry.ops.some((o) => o.op === "-" && o.target === linkPath))
+    assert.ok(dry.ops.some((o) => o.op === "-" && o.target === copyDir))
+    assert.equal(fs.existsSync(linkPath), true)
+    assert.equal(fs.existsSync(copyDir), true)
+
+    // 正式运行：软链与可识别副本被清理，未识别目录保留并告警
+    const res = installGlobal({ env, agentIds: ["claude-code"] })
+    assert.equal(fs.existsSync(linkPath), false)
+    assert.equal(fs.existsSync(copyDir), false)
+    assert.equal(fs.existsSync(foreignDir), true)
+    assert.equal(fs.existsSync(wrongNameDir), true)
+    assert.ok(res.warnings.some((w) => w.includes("未识别")))
+
+    // 二次运行零改动（未识别目录只告警，不产生清理 op）
+    const again = installGlobal({ env, agentIds: ["claude-code"] })
+    assert.equal(again.changedCount, 0)
+  })
+
+  it("MiniMax Code 全局接入：原生读公共目录、不建 ~/.minimax/skills 软链、注入 ~/.minimax/AGENTS.md 且保留用户内容", () => {
+    const home = makeTempDir("um-g-minimax-")
+    fs.mkdirSync(path.join(home, ".minimax"), { recursive: true })
+    fs.writeFileSync(path.join(home, ".minimax", "AGENTS.md"), "# User Minimax Rules\n", "utf8")
+    const env = resolveEnv({ homeDir: home, commandExists: (cmd) => cmd === "mcode" })
+
+    assert.ok(detectHostAgents(env).includes("minimax-code"))
+
+    installGlobal({ env, agentIds: ["minimax-code"] })
+    assert.equal(fs.existsSync(path.join(home, ".minimax", "skills", "uni-memory")), false)
+    const prompt = fs.readFileSync(path.join(home, ".minimax", "AGENTS.md"), "utf8")
+    assert.match(prompt, /^# User Minimax Rules/)
+    assert.equal(hasManagedBlock(prompt), true)
+
+    const agent = inspectGlobalState(env).agents.find((a) => a.id === "minimax-code")
+    assert.equal(agent.universalGlobalSkill, true)
+    assert.equal(agent.skillStatus, "universal")
+    assert.equal(agent.installed, true)
+  })
+
+  it("WorkBuddy 国内版与国际版：各自私有目录建单技能软链，并注入各自 AGENTS.md 提示词块且保留用户内容", () => {
+    const home = makeTempDir("um-g-workbuddy-")
+    fs.mkdirSync(path.join(home, ".workbuddy"), { recursive: true })
+    fs.mkdirSync(path.join(home, ".workbuddy-ai"), { recursive: true })
+    fs.writeFileSync(path.join(home, ".workbuddy", "AGENTS.md"), "# User CN Rules\n", "utf8")
+    fs.writeFileSync(path.join(home, ".workbuddy-ai", "AGENTS.md"), "# User Intl Rules\n", "utf8")
+    const env = makeHostEnv(home, { apps: ["WorkBuddy.app", "WorkBuddy AI.app"] })
+
+    const detected = detectHostAgents(env)
+    assert.ok(detected.includes("workbuddy"))
+    assert.ok(detected.includes("workbuddy-ai"))
+
+    installGlobal({ env, agentIds: ["workbuddy", "workbuddy-ai"] })
+
+    // 两个版本各自建软链，互不干扰
+    for (const rel of [".workbuddy/skills/uni-memory", ".workbuddy-ai/skills/uni-memory"]) {
+      const p = path.join(home, rel)
+      assert.equal(fs.lstatSync(p).isSymbolicLink(), true, `${rel} 应为软链`)
+      assert.equal(fs.existsSync(path.join(p, "SKILL.md")), true)
+    }
+
+    const cn = fs.readFileSync(path.join(home, ".workbuddy", "AGENTS.md"), "utf8")
+    assert.match(cn, /^# User CN Rules/)
+    assert.equal(hasManagedBlock(cn), true)
+
+    const intl = fs.readFileSync(path.join(home, ".workbuddy-ai", "AGENTS.md"), "utf8")
+    assert.match(intl, /^# User Intl Rules/)
+    assert.equal(hasManagedBlock(intl), true)
+
+    const doc = doctorGlobal(env)
+    assert.equal(doc.ok, true, doc.problems.join("; "))
+  })
+
   it("doctor -g 能检测断链与旧版 v1 提示词，uninstall -g 默认保留 CLI 且 --purge-cli 才删 CLI", () => {
     const home = makeTempDir("um-g-uninst-")
-    const env = resolveEnv({ homeDir: home })
+    const env = makeHostEnv(home, { clis: ["claude", "codex"] })
 
     // 模拟已安装的 CLI 本体与双 shim（uni-memory + uni-memory.cmd）
     fs.mkdirSync(env.cliHome, { recursive: true })
@@ -388,19 +563,164 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     assert.equal(doctorGlobal(env).ok, true)
   })
 
-  it("inspectGlobalState 正确识别已接入、新检测与真源同步状态", () => {
+  it("inspectGlobalState 正确识别已接入与真源同步状态，未安装的 Agent 不算已接入", () => {
     const home = makeTempDir("um-g-state-")
-    fs.mkdirSync(path.join(home, ".claude"), { recursive: true })
-    fs.mkdirSync(path.join(home, ".pi"), { recursive: true })
-    const env = resolveEnv({ homeDir: home })
+    const env = makeHostEnv(home, { clis: ["claude", "pi"], apps: ["Trae CN.app", "Trae.app"] })
 
     installGlobal({ env, agentIds: ["claude-code"] })
     const st = inspectGlobalState(env)
     assert.equal(st.canonicalExists, true)
     assert.equal(st.canonicalInSync, true)
-    assert.deepEqual(st.installedAgentIds, ["claude-code"])
+    // 原生且无全局提示词文件的 Agent（trae-cn / trae）：本机装了 + 真源在 = 已接入
+    assert.deepEqual(st.installedAgentIds, ["claude-code", "trae-cn", "trae"])
     assert.equal(st.agents.find((a) => a.id === "pi")?.detected, true)
+    // 有全局提示词文件但没有托管块的原生 Agent 不算已接入
     assert.equal(st.agents.find((a) => a.id === "pi")?.installed, false)
+    // 本机没装的 Agent 即使真源存在、原生读公共目录，也不算已接入
+    assert.equal(st.agents.find((a) => a.id === "qoder")?.detected, false)
+    assert.equal(st.agents.find((a) => a.id === "qoder")?.installed, false)
+
+    // update -g 的刷新集合（installedAgentIds）包含无提示词文件的原生 Agent
+    const refreshed = installGlobal({ env, agentIds: st.installedAgentIds })
+    assert.equal(refreshed.changedCount, 0)
+    assert.ok(refreshed.notes.some((n) => n.includes("TRAE CN")))
+
+    // 真源缺失时原生 Agent 一律未接入
+    fs.rmSync(env.canonicalGlobalSkillDir, { recursive: true, force: true })
+    const stNoCanonical = inspectGlobalState(env)
+    assert.equal(stNoCanonical.canonicalExists, false)
+    assert.equal(stNoCanonical.agents.find((a) => a.id === "trae-cn")?.installed, false)
+    assert.equal(stNoCanonical.agents.find((a) => a.id === "trae")?.installed, false)
+  })
+
+  it("未安装的 Agent：doctor 只报残留不自动删，uninstall -g --agents 可手动清理", () => {
+    const home = makeTempDir("um-g-uninstalled-")
+    // 先在“装了”的状态下接入 Claude Code 与 Codex，再把两者的安装痕迹抹掉模拟卸载
+    const env = makeHostEnv(home, { clis: ["claude", "codex"] })
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true })
+    fs.writeFileSync(path.join(home, ".codex", "AGENTS.md"), "# Keep\n", "utf8")
+    installGlobal({ env, agentIds: ["claude-code", "codex"] })
+    const uninstalledEnv = makeHostEnv(home, { clis: [] })
+
+    const st = inspectGlobalState(uninstalledEnv)
+    assert.deepEqual(st.installedAgentIds, [])
+    assert.equal(st.agents.find((a) => a.id === "claude-code")?.detected, false)
+
+    const doc = doctorGlobal(uninstalledEnv)
+    assert.equal(doc.ok, true, doc.problems.join("; "))
+    assert.ok(doc.warnings.some((w) => w.includes("Claude Code") && w.includes("未安装") && w.includes("残留")))
+    assert.ok(doc.warnings.some((w) => w.includes("Codex") && w.includes("未安装") && w.includes("残留")))
+    // 只报警不落盘
+    assert.equal(fs.lstatSync(path.join(home, ".claude", "skills", "uni-memory")).isSymbolicLink(), true)
+    assert.equal(hasManagedBlock(fs.readFileSync(path.join(home, ".codex", "AGENTS.md"), "utf8")), true)
+
+    // update -g 不会给已卸载的 Agent 刷新任何东西
+    const refresh = installGlobal({ env: uninstalledEnv, agentIds: st.installedAgentIds })
+    assert.equal(refresh.changedCount, 0)
+
+    // 手动清理：显式点名即可删掉软链与提示词块
+    uninstallGlobal({ env: uninstalledEnv, agentIds: ["claude-code", "codex"] })
+    assert.equal(fs.existsSync(path.join(home, ".claude", "skills", "uni-memory")), false)
+    assert.equal(fs.readFileSync(path.join(home, ".codex", "AGENTS.md"), "utf8"), "# Keep\n")
+  })
+
+  it("wiredAgentIds 只看资产是否就位：工具检测不到时 update -g 仍能升级过旧的提示词块", () => {
+    const home = makeTempDir("um-g-wired-")
+    const env = makeHostEnv(home, { clis: ["claude"] })
+    installGlobal({ env, agentIds: ["claude-code"] })
+
+    // 把块降级成旧版本，模拟升级前留下的残留
+    const claudeMd = path.join(home, ".claude", "CLAUDE.md")
+    fs.writeFileSync(
+      claudeMd,
+      fs.readFileSync(claudeMd, "utf8").replace("uni-memory:begin v3", "uni-memory:begin v2"),
+      "utf8",
+    )
+
+    // 工具从 PATH 消失（IDE 内置、非常规路径、终端 PATH 没带上）
+    const goneEnv = makeHostEnv(home, { clis: [] })
+    const st = inspectGlobalState(goneEnv)
+    const claude = st.agents.find((a) => a.id === "claude-code")
+    assert.equal(claude.detected, false)
+    assert.equal(claude.installed, false)
+    // 资产还在，所以仍算“已就位”，必须留在刷新集合里
+    assert.equal(claude.wired, true)
+    assert.deepEqual(st.installedAgentIds, [])
+    assert.ok(st.wiredAgentIds.includes("claude-code"))
+
+    // doctor 把“块过旧”当问题报出来，而不是只建议删残留
+    const doc = doctorGlobal(goneEnv)
+    assert.equal(doc.ok, false)
+    assert.ok(doc.problems.some((p) => p.includes("Claude Code") && p.includes("版本过旧")))
+
+    // update -g（用 wiredAgentIds）必须把旧块升到当前版本
+    const res = installGlobal({ env: goneEnv, agentIds: st.wiredAgentIds })
+    assert.ok(res.changedCount > 0)
+    const after = fs.readFileSync(claudeMd, "utf8")
+    assert.equal(after.includes("uni-memory:begin v2"), false)
+    assert.equal(after.includes("uni-memory:begin v3"), true)
+
+    // 只保留安装痕迹、没有块过旧时，doctor 仍只报警不动盘
+    const docClean = doctorGlobal(makeHostEnv(home, { clis: ["claude"] }))
+    assert.equal(docClean.ok, true, docClean.problems.join("; "))
+  })
+
+  it("全局遗留清理删完会收掉空的 skills 目录，但保留 Agent 私有根目录", () => {
+    const home = makeTempDir("um-g-prune-")
+    const env = resolveEnv({ homeDir: home })
+    installGlobal({ env, agentIds: ["claude-code"] })
+
+    const linkPath = path.join(home, ".trae-cn", "skills", "uni-memory")
+    fs.mkdirSync(path.dirname(linkPath), { recursive: true })
+    fs.symlinkSync(env.canonicalGlobalSkillDir, linkPath, "dir")
+
+    installGlobal({ env, agentIds: ["claude-code"] })
+    assert.equal(fs.existsSync(linkPath), false)
+    assert.equal(fs.existsSync(path.join(home, ".trae-cn", "skills")), false)
+    // 边界停在 Agent 私有根目录，不能把 ~/.trae-cn 本身也删了
+    assert.equal(fs.existsSync(path.join(home, ".trae-cn")), true)
+  })
+
+  it("isRecognizedUniMemoryCopy 只认 SKILL.md + references 的纯文件清单，含软链或额外条目一律判否", () => {
+    const dir = makeTempDir("um-copy-")
+    fs.mkdirSync(path.join(dir, "references"), { recursive: true })
+    fs.writeFileSync(path.join(dir, "SKILL.md"), "---\nname: uni-memory\n---\n", "utf8")
+    fs.writeFileSync(path.join(dir, "references", "writing-guide.md"), "# r\n", "utf8")
+    assert.equal(isRecognizedUniMemoryCopy(dir), true)
+
+    // 软链（哪怕指向的是一份合法文件）不认：交给人工确认，避免顺着链接误删用户目录
+    const link = path.join(dir, "references", "linked.md")
+    fs.symlinkSync(path.join(dir, "references", "writing-guide.md"), link)
+    assert.equal(isRecognizedUniMemoryCopy(dir), false)
+    fs.unlinkSync(link)
+
+    fs.writeFileSync(path.join(dir, "extra.txt"), "mine", "utf8")
+    assert.equal(isRecognizedUniMemoryCopy(dir), false)
+  })
+
+  it("hostAppExists 在 win32 下认 .exe / .lnk / 安装目录内同名 exe，macOS 只认 .app", () => {
+    const home = makeTempDir("um-app-detect-")
+    const appsDir = path.join(home, "Programs")
+
+    const macEnv = resolveEnv({ homeDir: home, platform: "darwin", applicationsDirs: [appsDir] })
+    assert.equal(detectHostAgent(getAgent("trae-cn"), macEnv), false)
+    fs.mkdirSync(path.join(appsDir, "Trae CN.app"), { recursive: true })
+    assert.equal(detectHostAgent(getAgent("trae-cn"), macEnv), true)
+
+    const winHome = makeTempDir("um-app-detect-win-")
+    const winApps = path.join(winHome, "Programs")
+    fs.mkdirSync(winApps, { recursive: true })
+    const winEnv = resolveEnv({ homeDir: winHome, platform: "win32", applicationsDirs: [winApps] })
+    assert.equal(detectHostAgent(getAgent("trae-cn"), winEnv), false)
+    fs.writeFileSync(path.join(winApps, "Trae CN.lnk"), "shortcut", "utf8")
+    assert.equal(detectHostAgent(getAgent("trae-cn"), winEnv), true)
+
+    const winHome2 = makeTempDir("um-app-detect-win2-")
+    const winApps2 = path.join(winHome2, "Programs")
+    const winEnv2 = resolveEnv({ homeDir: winHome2, platform: "win32", applicationsDirs: [winApps2] })
+    fs.mkdirSync(path.join(winApps2, "WorkBuddy AI"), { recursive: true })
+    fs.writeFileSync(path.join(winApps2, "WorkBuddy AI", "WorkBuddy AI.exe"), "binary", "utf8")
+    assert.equal(detectHostAgent(getAgent("workbuddy-ai"), winEnv2), true)
   })
 })
 
@@ -514,35 +834,125 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     installGlobal({ env, agentIds: ["claude-code"] })
 
     const proj = makeTempDir("um-p-inst-")
-    // 预置一个用户自写、无标记的 Cursor 规则文件
-    fs.mkdirSync(path.join(proj, ".cursor", "rules"), { recursive: true })
-    const userCursorRule = path.join(proj, ".cursor", "rules", "uni-memory.mdc")
-    fs.writeFileSync(userCursorRule, "# User Custom Cursor Rule\n", "utf8")
+    // 预置一个用户自写、无标记的 TRAE 规则文件
+    fs.mkdirSync(path.join(proj, ".trae", "rules"), { recursive: true })
+    const userTraeRule = path.join(proj, ".trae", "rules", "uni-memory.md")
+    fs.writeFileSync(userTraeRule, "# User Custom Trae Rule\n", "utf8")
 
     const res = installProject({
       projectRoot: proj,
       env,
-      agentIds: ["claude-code", "cursor", "trae-cn"],
+      agentIds: ["claude-code", "trae-cn"],
     })
     assert.equal(res.skippedLocalSkill, true)
     assert.equal(fs.existsSync(path.join(proj, ".agents", "skills", "uni-memory")), false)
     assert.equal(hasManagedBlock(fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8")), true)
     assert.equal(hasManagedBlock(fs.readFileSync(path.join(proj, "CLAUDE.md"), "utf8")), true)
-    assert.equal(fs.existsSync(path.join(proj, ".trae", "rules", "uni-memory.md")), true)
-    // 无标记的用户 Cursor 规则必须原样保留
-    assert.equal(fs.readFileSync(userCursorRule, "utf8"), "# User Custom Cursor Rule\n")
+    // 无标记的用户规则必须原样保留
+    assert.equal(fs.readFileSync(userTraeRule, "utf8"), "# User Custom Trae Rule\n")
     assert.ok(res.warnings.some((w) => w.includes("无 uni-memory 标记")))
+    // 已移除的 Cursor 不再生成任何项目旁挂规则
+    assert.equal(fs.existsSync(path.join(proj, ".cursor", "rules", "uni-memory.mdc")), false)
 
-    // 显式 --with-skill 落盘本地单技能软链
+    // 显式 --with-skill 落盘本地单技能软链（仅 Claude Code 与 WorkBuddy 两版）
     const withLocal = installProject({
       projectRoot: proj,
       env,
-      agentIds: ["claude-code"],
+      agentIds: ["claude-code", "workbuddy", "workbuddy-ai", "opencode", "trae-cn", "qoder-cn", "minimax-code"],
       withSkill: true,
     })
     assert.equal(withLocal.skippedLocalSkill, false)
     assert.equal(fs.existsSync(path.join(proj, ".agents", "skills", "uni-memory", "SKILL.md")), true)
     assert.equal(fs.lstatSync(path.join(proj, ".claude", "skills", "uni-memory")).isSymbolicLink(), true)
+    assert.equal(fs.lstatSync(path.join(proj, ".workbuddy", "skills", "uni-memory")).isSymbolicLink(), true)
+    assert.equal(fs.lstatSync(path.join(proj, ".workbuddy-ai", "skills", "uni-memory")).isSymbolicLink(), true)
+    // 原生读取 .agents/skills 的 Agent 不建项目私有技能条目
+    for (const rel of [
+      ".opencode/skills/uni-memory",
+      ".trae/skills/uni-memory",
+      ".qoder/skills/uni-memory",
+      ".minimax/skills/uni-memory",
+    ]) {
+      assert.equal(fs.existsSync(path.join(proj, rel)), false, `${rel} 不应存在`)
+    }
+  })
+
+  it("项目级遗留私有技能条目：软链与可识别副本自动清理，未识别目录保留并告警，doctor 只报告、dry-run 不改盘", () => {
+    const home = makeTempDir("um-p-legacy-skill-home-")
+    const env = resolveEnv({ homeDir: home })
+    installGlobal({ env, agentIds: ["claude-code"] })
+    const proj = makeTempDir("um-p-legacy-skill-")
+
+    const localCanonical = path.join(proj, ".agents", "skills", "uni-memory")
+    fs.mkdirSync(path.join(localCanonical, "references"), { recursive: true })
+    fs.writeFileSync(path.join(localCanonical, "SKILL.md"), "---\nname: uni-memory\n---\n", "utf8")
+
+    // 1) 遗留托管软链（.trae/skills）
+    const linkPath = path.join(proj, ".trae", "skills", "uni-memory")
+    fs.mkdirSync(path.dirname(linkPath), { recursive: true })
+    fs.symlinkSync(localCanonical, linkPath, "dir")
+
+    // 2) 可识别副本（.qoder/skills）
+    const copyDir = path.join(proj, ".qoder", "skills", "uni-memory")
+    fs.mkdirSync(path.join(copyDir, "references"), { recursive: true })
+    fs.writeFileSync(path.join(copyDir, "SKILL.md"), "---\nname: uni-memory\n---\n", "utf8")
+    fs.writeFileSync(path.join(copyDir, "references", "writing-guide.md"), "# old\n", "utf8")
+
+    // 3) 未识别目录（.opencode/skills）
+    const foreignDir = path.join(proj, ".opencode", "skills", "uni-memory")
+    fs.mkdirSync(foreignDir, { recursive: true })
+    fs.writeFileSync(path.join(foreignDir, "SKILL.md"), "---\nname: uni-memory\n---\n", "utf8")
+    fs.writeFileSync(path.join(foreignDir, "custom.txt"), "user-owned", "utf8")
+
+    assert.deepEqual(
+      new Map(collectProjectLegacySkillFindings(proj).map((f) => [f.dir, f.kind])),
+      new Map([
+        [".trae/skills", "managed-link"],
+        [".qoder/skills", "recognized-copy"],
+        [".opencode/skills", "unrecognized"],
+      ]),
+    )
+
+    // doctor 只报告不落盘
+    const doc = doctorProject(proj, env)
+    assert.ok(doc.warnings.some((w) => w.includes("可自动清理") && w.includes(".trae")))
+    assert.ok(doc.warnings.some((w) => w.includes("需人工处理") && w.includes(".opencode")))
+    assert.equal(fs.existsSync(linkPath), true)
+
+    // dry-run 只预览不改盘
+    const dry = updateProject({ projectRoot: proj, env, dryRun: true })
+    assert.ok(dry.ops.some((o) => o.op === "-" && o.target === linkPath))
+    assert.equal(fs.existsSync(linkPath), true)
+
+    // 正式清理：软链与可识别副本删除，未识别目录保留并告警
+    const res = updateProject({ projectRoot: proj, env })
+    assert.equal(fs.existsSync(linkPath), false)
+    assert.equal(fs.existsSync(copyDir), false)
+    assert.equal(fs.existsSync(foreignDir), true)
+    assert.ok(res.warnings.some((w) => w.includes("未识别")))
+  })
+
+  it("doctor 对遗留私有技能目录只报一次，不再附带“建议 uninstall 清理”的错误指引", () => {
+    const home = makeTempDir("um-p-dedupe-home-")
+    const env = makeHostEnv(home, { clis: ["claude"] })
+    installGlobal({ env, agentIds: ["claude-code"] })
+    const proj = makeTempDir("um-p-dedupe-")
+
+    // 遗留目录里的未识别条目：uninstall 不会删它，所以不能建议用户跑 uninstall
+    const foreignDir = path.join(proj, ".opencode", "skills", "uni-memory")
+    fs.mkdirSync(foreignDir, { recursive: true })
+    fs.writeFileSync(path.join(foreignDir, "SKILL.md"), "---\nname: uni-memory\n---\n", "utf8")
+    fs.writeFileSync(path.join(foreignDir, "keep.txt"), "user-owned", "utf8")
+
+    const doc = doctorProject(proj, env)
+    const hits = doc.warnings.filter((w) => w.includes(".opencode/skills/uni-memory"))
+    assert.equal(hits.length, 1, `同一路径应只报一次，实际：${doc.warnings.join(" | ")}`)
+    assert.ok(hits[0].includes("需人工处理"))
+    assert.equal(
+      doc.warnings.some((w) => w.includes("与全局 Skill 重复") && w.includes(".opencode")),
+      false,
+      "遗留目录不应再走“本地 Skill 重复”的旧提示",
+    )
   })
 
   it("项目级 uninstall 兼容清理旧版 v1 插件/Hook/规则，保护 docs/memory/、其他技能与用户 Claude Hook", () => {
@@ -613,13 +1023,14 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     const res = uninstallProject({ projectRoot: proj })
     assert.ok(res.applied > 0)
 
-    // 旧插件、旧规则、旧 uni-memory 技能全清理
+    // 旧插件、旧 uni-memory 技能全清理
     assert.equal(fs.existsSync(path.join(proj, ".opencode", "plugins", "uni-memory.js")), false)
     assert.equal(fs.existsSync(path.join(proj, ".claude", "hooks", "uni-memory.mjs")), false)
     assert.equal(fs.existsSync(path.join(proj, ".pi", "extensions", "uni-memory.ts")), false)
-    assert.equal(fs.existsSync(path.join(proj, ".cursor", "rules", "uni-memory.mdc")), false)
     assert.equal(fs.existsSync(path.join(proj, ".agents", "skills", "uni-memory")), false)
     assert.equal(fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8"), "# Project\n")
+    // 已移除的 Cursor 不做任何清理，其旁挂规则原样保留
+    assert.equal(fs.existsSync(path.join(proj, ".cursor", "rules", "uni-memory.mdc")), true)
 
     // 用户自己的 Claude hook、其他技能、整目录软链和 docs/memory/ 全部完好无损
     const settingsAfter = JSON.parse(fs.readFileSync(path.join(proj, ".claude", "settings.json"), "utf8"))
@@ -679,10 +1090,10 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     assert.equal(fs.existsSync(hookFile), true)
     assert.match(fs.readFileSync(hookFile, "utf8"), /uni-memory check --staged/)
 
-    // 3. 用户自定义的非托管 .cursor/skills/uni-memory 软链在 uninstall 时受保护
+    // 3. 用户自定义的非托管 .opencode/skills/uni-memory 软链在 uninstall 时受保护
     const customTarget = makeTempDir("um-custom-skill-")
-    fs.mkdirSync(path.join(proj, ".cursor", "skills"), { recursive: true })
-    const customLink = path.join(proj, ".cursor", "skills", "uni-memory")
+    fs.mkdirSync(path.join(proj, ".opencode", "skills"), { recursive: true })
+    const customLink = path.join(proj, ".opencode", "skills", "uni-memory")
     fs.symlinkSync(customTarget, customLink, "dir")
 
     const uninst = uninstallProject({ projectRoot: proj })
@@ -769,7 +1180,7 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
   it("doctorGlobal 与 doctorProject 能检测同版本（v3）提示词块和旁挂规则的内容漂移，以及 v2 -> v3 原地升级", () => {
     const home = makeTempDir("um-drift-home-")
     const proj = makeTempDir("um-drift-proj-")
-    const env = resolveEnv({ homeDir: home })
+    const env = makeHostEnv(home, { clis: ["claude"] })
 
     // 0. 旧版 v2 提示词块被 doctorGlobal 检出，并被 installGlobal 原地升级为 v3 且保留用户内容
     installGlobal({ env, agentIds: ["claude-code"] })
@@ -801,17 +1212,17 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     installGlobal({ env, agentIds: ["claude-code"] })
     assert.equal(doctorGlobal(env).ok, true)
 
-    // 2. 项目级 AGENTS.md 与 Cursor 旁挂规则均为同版本 v3 但内容过旧
+    // 2. 项目级 AGENTS.md 与 TRAE 旁挂规则均为同版本 v3 但内容过旧
     initProject({ projectRoot: proj, env })
-    installProject({ projectRoot: proj, env, agentIds: ["cursor", "codex"] })
+    installProject({ projectRoot: proj, env, agentIds: ["trae-cn", "codex"] })
     fs.writeFileSync(
       path.join(proj, "AGENTS.md"),
       "<!-- uni-memory:begin v3 -->\n旧版项目规则\n<!-- uni-memory:end -->\n",
       "utf8",
     )
     fs.writeFileSync(
-      path.join(proj, ".cursor", "rules", "uni-memory.mdc"),
-      "---\ndescription: test\nalwaysApply: true\n---\n\n<!-- uni-memory:file v3 -->\n\n旧版旁挂规则\n",
+      path.join(proj, ".trae", "rules", "uni-memory.md"),
+      "---\nalwaysApply: true\ndescription: test\n---\n\n<!-- uni-memory:file v3 -->\n\n旧版旁挂规则\n",
       "utf8",
     )
     const docProjStale = doctorProject(proj, env)
