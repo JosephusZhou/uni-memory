@@ -14,8 +14,10 @@ import {
   cleanUnusedStorage,
   collectStats,
   contextEntries,
+  findRoot,
   gcEntries,
   getMemoryStatus,
+  hasProjectMarkers,
   listGlobalProjects,
   loadConfig,
   migrateStorage,
@@ -1406,5 +1408,21 @@ sources: []
     unbindGlobalProject(movedDir, { env })
     assert.equal(getMemoryStatus(movedDir, { env }).initialized, false)
     assert.equal(fs.existsSync(path.join(created.dir, "2026-12-11-keep-me.md")), true)
+  })
+})
+
+describe("项目根判定：家目录不能凭 opencode 配置算成项目根", () => {
+  it("hasProjectMarkers 支持显式 homeDir，findRoot 从家目录子目录往上时不会停在家目录", () => {
+    const home = makeProject()
+    fs.mkdirSync(path.join(home, ".opencode"), { recursive: true })
+    const sub = path.join(home, "scratch")
+    fs.mkdirSync(sub, { recursive: true })
+
+    // 普通目录：.opencode / opencode.json 都算项目标记
+    assert.equal(hasProjectMarkers(home), true)
+    // 显式认定它是家目录：只剩 .git / docs/memory 这类强标记
+    assert.equal(hasProjectMarkers(home, { homeDir: home }), false)
+    // findRoot 也不会把它当项目根，而是原样返回起点
+    assert.equal(findRoot(sub, { homeDir: home }), sub)
   })
 })

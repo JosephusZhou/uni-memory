@@ -107,10 +107,16 @@ function defaultApplicationsDirs(platform, homeDir) {
   return [...new Set(dirs)]
 }
 
+/**
+ * 家目录的唯一解析入口（与 resolveEnv 同一套优先级），避免“CLI 认为的家”和
+ * “os.homedir() 认为的家”不是同一个目录（测试/沙箱里 HOME 与 UNI_MEMORY_TEST_HOME 常常不一致）。
+ */
+export function resolveHomeDir(homeDir) {
+  return path.resolve(homeDir || process.env.UNI_MEMORY_TEST_HOME || process.env.HOME || os.homedir())
+}
+
 export function resolveEnv(options = {}) {
-  const homeDir = path.resolve(
-    options.homeDir || process.env.UNI_MEMORY_TEST_HOME || process.env.HOME || os.homedir(),
-  )
+  const homeDir = resolveHomeDir(options.homeDir)
   const cliHome = path.resolve(
     options.cliHome || process.env.UNI_MEMORY_HOME || path.join(homeDir, ".local", "share", "uni-memory"),
   )

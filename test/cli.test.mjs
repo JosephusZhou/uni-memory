@@ -23,7 +23,7 @@ function makeTempDir(prefix = "um-cli-") {
   return dir
 }
 
-function runBin(args, { cwd = REPO_ROOT, homeDir, expectFail = false } = {}) {
+function runBin(args, { cwd = REPO_ROOT, homeDir, expectFail = false, extraEnv = {} } = {}) {
   const env = {
     ...process.env,
     ...(homeDir
@@ -37,6 +37,7 @@ function runBin(args, { cwd = REPO_ROOT, homeDir, expectFail = false } = {}) {
           UNI_MEMORY_BIN_DIR: path.join(homeDir, ".local", "bin"),
         }
       : {}),
+    ...extraEnv,
   }
   try {
     const stdout = execFileSync(process.execPath, [CLI_BIN, ...args], {
@@ -145,6 +146,9 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
     })
     assert.match(out, /已安装/)
     assert.match(out, /PATH 未包含/)
+    assert.match(out, /下一步：/)
+    assert.match(out, /uni-memory install -g/)
+    assert.doesNotMatch(out, /update -g/)
     const installedBin = path.join(binDir, "uni-memory")
     assert.equal(fs.lstatSync(installedBin).isSymbolicLink(), true)
     assert.equal(fs.realpathSync(installedBin), fs.realpathSync(path.join(installHome, "bin", "uni-memory.mjs")))
@@ -164,6 +168,24 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
       encoding: "utf8",
     })
     assert.equal(fs.realpathSync(installedBin), fs.realpathSync(CLI_BIN))
+
+    // 已接入过全局 Agent 的再次安装 = 升级：提示 update -g，不再让人重跑 install -g
+    fs.mkdirSync(path.join(home, ".agents", "skills", "uni-memory"), { recursive: true })
+    const upgradeOut = execFileSync("bash", [INSTALL_SH], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        HOME: home,
+        UNI_MEMORY_HOME: installHome,
+        UNI_MEMORY_BIN_DIR: binDir,
+        PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      },
+      encoding: "utf8",
+    })
+    assert.match(upgradeOut, /已重新安装（版本未变）|已更新/)
+    assert.match(upgradeOut, /下一步（升级）：/)
+    assert.match(upgradeOut, /uni-memory update -g/)
+    assert.doesNotMatch(upgradeOut, /运行 `uni-memory install -g`/)
   })
 
   it("upgrade 拒绝脏工作区；工作区干净时从 bare 仓库拉取更新并自动刷新全局 Skill", () => {
@@ -346,6 +368,9 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
 
     const text = raw.toString("utf8")
     assert.match(text, /https:\/\/github\.com\/JosephusZhou\/uni-memory\.git/)
+    // 升级场景必须提示 update -g，而不是让用户重跑 install -g
+    assert.match(text, /uni-memory update -g/)
+    assert.match(text, /previousVersion/)
     assert.doesNotMatch(text, /zhousenfeng\/uni-memory/)
     for (const token of [
       "--link",
@@ -505,14 +530,24 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
     const homeDir = path.join(tmp, "home")
     const env = resolveEnv({ homeDir })
 
-    // 1. 未初始化目录：status 退出 0 且提示未初始化；status --check 非零退出；不建目录
+    // 1. 未初始化目录：status 退出 0 且提示未初始化；status --check 输出 no-project 并以 2 退出；不建目录
     const repoA = path.join(tmp, "repo-a")
     fs.mkdirSync(repoA, { recursive: true })
     const plainStatus = runBin(["status"], { cwd: repoA, homeDir })
-    assert.match(plainStatus.stdout, /未初始化/)
+    assert.match(plainStatus.stdout, /不在任何项目内/)
     const checkFail = runBin(["status", "--check"], { cwd: repoA, homeDir, expectFail: true })
-    assert.match(checkFail.stdout, /uninitialized/)
+    assert.equal(checkFail.code, 2)
+    assert.match(checkFail.stdout, /no-project/)
+    assert.match(checkFail.stderr, /--root/)
     assert.equal(fs.existsSync(path.join(repoA, "docs", "memory")), false)
+
+    // 1b. 在 git 仓库内但未启用记忆：应区分成 uninitialized 并以 1 退出（不得与 no-project 混淆）
+    const repoNoMemory = path.join(tmp, "repo-no-memory")
+    fs.mkdirSync(repoNoMemory, { recursive: true })
+    git(repoNoMemory, ["init", "-q"])
+    const repoCheck = runBin(["status", "--check"], { cwd: repoNoMemory, homeDir, expectFail: true })
+    assert.equal(repoCheck.code, 1)
+    assert.match(repoCheck.stdout, /uninitialized/)
 
     // 2. 创建两个同前缀全局项目用于验证模糊前缀与唯一前缀匹配
     const p1 = createGlobalProject({ uuid: "aaab1111-0000-4000-8000-000000000001", name: "alpha-app" }, env)
@@ -538,6 +573,9 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
     assert.match(bind1.stdout, /aaab1111/)
     const checkOk = runBin(["status", "--check"], { cwd: repoA, homeDir })
     assert.match(checkOk.stdout, /global:markdown:aaab1111/)
+    // 4b. 在仓库外（此处为 tmp）用 --root 指回仓库：探针同样返回 0，避免 Agent 因 cwd 不对而误报未初始化
+    const checkFromOutside = runBin(["status", "--check", "--root", repoA], { cwd: tmp, homeDir })
+    assert.match(checkFromOutside.stdout, /global:markdown:aaab1111/)
     runBin(
       ["new", "--title", "全局绑定后写入测试", "--type", "decision", "--tags", "bind", "--body", "## 结论\n\n绑定生效。"],
       { cwd: repoA, homeDir },
@@ -592,5 +630,74 @@ describe("Group 6: CLI 分发、install.sh 引导安装与 upgrade 自升级", (
       fs.readdirSync(p1.dir).some((f) => f.endsWith(".md") && f !== "INDEX.md"),
       true,
     )
+  })
+
+  it("status --check 四态探针：已启用 / uninitialized / no-project / unavailable 各自独立，退出码与 token 一致", () => {
+    const tmp = makeTempDir("um-probe-")
+    const homeDir = path.join(tmp, "home")
+    const env = resolveEnv({ homeDir })
+
+    // 已启用（全局 sqlite）的仓库
+    const repo = path.join(tmp, "repo")
+    fs.mkdirSync(repo, { recursive: true })
+    git(repo, ["init", "-q"])
+    const proj = createGlobalProject({ uuid: "bbbb1111-0000-4000-8000-000000000001", name: "probe" }, env)
+    fs.writeFileSync(path.join(proj.dir, "config.json"), JSON.stringify({ storage: "sqlite" }, null, 2))
+    runBin(["bind", "bbbb1111"], { cwd: repo, homeDir })
+
+    if (supportsSqlite()) {
+      const okProbe = runBin(["status", "--check"], { cwd: repo, homeDir })
+      assert.equal(okProbe.code, 0)
+      assert.match(okProbe.stdout, /global:sqlite:bbbb1111/)
+      const okJson = JSON.parse(runBin(["status", "--json", "--check"], { cwd: repo, homeDir }).stdout)
+      assert.equal(okJson.reason, "ok")
+      assert.equal(okJson.usable, true)
+    } else {
+      // 已启用但当前 Node 读不了 SQLite：必须报 unavailable(3)，不能伪装成未初始化(1)
+      const blocked = runBin(["status", "--check"], { cwd: repo, homeDir, expectFail: true })
+      assert.equal(blocked.code, 3)
+      assert.match(blocked.stdout, /unavailable:sqlite:node-/)
+      assert.match(blocked.stderr, /22\.5/)
+      const blockedJson = JSON.parse(
+        runBin(["status", "--json", "--check"], { cwd: repo, homeDir, expectFail: true }).stdout,
+      )
+      assert.equal(blockedJson.reason, "unavailable")
+      assert.equal(blockedJson.usable, false)
+    }
+
+    // 仓库内未启用：uninitialized(1)
+    const plainRepo = path.join(tmp, "plain-repo")
+    fs.mkdirSync(plainRepo, { recursive: true })
+    git(plainRepo, ["init", "-q"])
+    const uninit = runBin(["status", "--check"], { cwd: path.join(plainRepo), homeDir, expectFail: true })
+    assert.equal(uninit.code, 1)
+    assert.match(uninit.stdout, /^uninitialized$/m)
+
+    // 仓库外（cwd 未落在任何项目内）：no-project(2)
+    // 同时放入 ~/.opencode（opencode 的全局配置目录），验证家目录不会因此被当成项目根
+    fs.mkdirSync(path.join(homeDir, ".opencode"), { recursive: true })
+    const outside = path.join(homeDir, "scratch")
+    fs.mkdirSync(outside, { recursive: true })
+    const noProject = runBin(["status", "--check"], { cwd: outside, homeDir, expectFail: true })
+    assert.equal(noProject.code, 2)
+    assert.match(noProject.stdout, /^no-project$/m)
+    assert.match(noProject.stderr, /--root/)
+
+    // HOME 与 UNI_MEMORY_TEST_HOME 不一致时，家目录判定必须跟 CLI 的 home 解析走同一套优先级：
+    // 假家目录里放了 ~/.opencode，从它下面的子目录探针仍应是 no-project(2)，不能被误判成“未初始化”(1)
+    const realHome = path.join(tmp, "real-home")
+    const fakeHome = path.join(tmp, "fake-home")
+    fs.mkdirSync(realHome, { recursive: true })
+    fs.mkdirSync(path.join(fakeHome, ".opencode"), { recursive: true })
+    const fakeOutside = path.join(fakeHome, "scratch")
+    fs.mkdirSync(fakeOutside, { recursive: true })
+    const mismatchedHome = runBin(["status", "--check"], {
+      cwd: fakeOutside,
+      homeDir: realHome,
+      expectFail: true,
+      extraEnv: { UNI_MEMORY_TEST_HOME: fakeHome },
+    })
+    assert.equal(mismatchedHome.code, 2)
+    assert.match(mismatchedHome.stdout, /^no-project$/m)
   })
 })

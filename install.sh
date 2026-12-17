@@ -39,7 +39,19 @@ if [ "$NODE_MAJOR" -lt 18 ]; then
   die "需要 Node.js >= 18，当前版本：$(node -v 2>/dev/null || echo unknown)"
 fi
 
-# 2. 判断是本地源码目录运行，还是管道/远程运行
+# 2. 判断首次安装还是升级（决定结尾给 install -g 还是 update -g）
+PREV_VERSION=""
+if [ -x "$BIN_DIR/uni-memory" ]; then
+  PREV_VERSION=$("$BIN_DIR/uni-memory" --version 2>/dev/null | head -n 1 || true)
+fi
+if [ -z "$PREV_VERSION" ] && [ -f "$INSTALL_HOME/package.json" ]; then
+  PREV_VERSION=$(node -p "require('$INSTALL_HOME/package.json').version" 2>/dev/null || true)
+fi
+# 已接入过全局 Agent（全局技能真源存在）才算“需要刷新”，否则仍要 install -g
+WIRED=0
+[ -d "$HOME/.agents/skills/uni-memory" ] && WIRED=1
+
+# 3. 判断是本地源码目录运行，还是管道/远程运行
 LOCAL_SRC=""
 if [ "${UNI_MEMORY_REMOTE:-0}" != "1" ] && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
   _dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -103,7 +115,13 @@ mkdir -p "$BIN_DIR"
 ln -sfn "$ENTRY" "$BIN_DIR/uni-memory"
 
 VERSION=$("$BIN_DIR/uni-memory" --version)
-echo "✔ uni-memory v${VERSION} 已安装：${BIN_DIR}/uni-memory -> ${ENTRY}"
+if [ -n "$PREV_VERSION" ] && [ "$PREV_VERSION" != "$VERSION" ]; then
+  echo "✔ uni-memory v${PREV_VERSION} → v${VERSION} 已更新：${BIN_DIR}/uni-memory -> ${ENTRY}"
+elif [ -n "$PREV_VERSION" ]; then
+  echo "✔ uni-memory v${VERSION} 已重新安装（版本未变）：${BIN_DIR}/uni-memory -> ${ENTRY}"
+else
+  echo "✔ uni-memory v${VERSION} 已安装：${BIN_DIR}/uni-memory -> ${ENTRY}"
+fi
 
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;
@@ -115,6 +133,21 @@ case ":${PATH:-}:" in
 esac
 
 echo ""
-echo "下一步："
-echo "  1. 运行 \`uni-memory install -g\` 为本机已装 Agent 接入全局技能与提示词"
-echo "  2. 进入目标项目运行 \`uni-memory init\` 初始化 docs/memory/"
+if [ -n "$PREV_VERSION" ] && [ "$WIRED" = "1" ]; then
+  echo "下一步（升级）："
+  echo "  1. 运行 \`uni-memory update -g\` 把全局技能与提示词刷新到 v${VERSION}"
+  echo "  2. 已启用的项目不用重新 init；只有新项目才运行 \`uni-memory init\`"
+  echo "  3. 可选：\`uni-memory doctor -g\` 体检全局接入状态"
+elif [ -n "$PREV_VERSION" ]; then
+  if [ "$PREV_VERSION" = "$VERSION" ]; then
+    echo "下一步（CLI 已是 v${VERSION}，但还没接入 Agent）："
+  else
+    echo "下一步（CLI 已从 v${PREV_VERSION} 更新到 v${VERSION}，但还没接入 Agent）："
+  fi
+  echo "  1. 运行 \`uni-memory install -g\` 为本机已装 Agent 接入全局技能与提示词"
+  echo "  2. 进入目标项目运行 \`uni-memory init\` 初始化 docs/memory/"
+else
+  echo "下一步："
+  echo "  1. 运行 \`uni-memory install -g\` 为本机已装 Agent 接入全局技能与提示词"
+  echo "  2. 进入目标项目运行 \`uni-memory init\` 初始化 docs/memory/"
+fi

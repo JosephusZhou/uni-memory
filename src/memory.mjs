@@ -25,7 +25,7 @@ import {
   syncSleepMs,
 } from "./global-store.mjs"
 import { detectLegacyHooks, formatProjectLegacyHookWarnings } from "./legacy-hooks.mjs"
-import { ASSETS_DIR, readPackageVersion } from "./paths.mjs"
+import { ASSETS_DIR, readPackageVersion, resolveHomeDir } from "./paths.mjs"
 import {
   assertSqliteSupported,
   initSqliteDb,
@@ -170,26 +170,41 @@ search 选项：
   项目级优先于全局级。索引由本脚本生成，不要手改。
 
 status / projects / bind / unbind / rename 选项：
-  status --check        快速探测当前项目是否已初始化（未初始化时非零退出，供 Agent 门控使用）
-  status --json         以 JSON 输出当前作用域、后端、存储路径、UUID 与冲突告警
+  status --check        门控探针（供 Agent 使用），输出单个 token 并按状态给退出码：
+                          0 已启用：global:sqlite:<uuid> / project:markdown
+                          1 项目内未启用：uninitialized
+                          2 当前目录不在任何项目内：no-project（需改用 --root <项目根>）
+                          3 已启用但当前 Node 读不了 SQLite（自动切换更高 Node 失败）：unavailable:sqlite:node-<版本>
+  status --json         以 JSON 输出当前作用域、后端、存储路径、UUID 与冲突告警（含 probe/reason/usable）
   projects --json       以 JSON 列出本机所有全局记忆项目及记忆统计
   bind <prefix>         按完整 UUID 或唯一前缀将当前项目绑定到指定全局记忆库（--force 允许覆盖现有绑定）
   unbind                解除当前目录与全局记忆库的绑定（不会删除全局记忆数据）
   rename <新项目名>     修改当前全局记忆项目的显示名称（可用 --uuid <前缀> 指定其他全局项目）`)
 }
 
+const STRICT_PROJECT_MARKERS = [MEMORY_DIR, [".git"]]
+// opencode 的全局配置就落在 ~/.opencode，家目录不能凭它算作“项目根”，否则任何在 home 下的 cwd 都会被误判成某个未启用的项目
+const TOOL_CONFIG_MARKERS = [["opencode.json"], ["opencode.jsonc"], [".opencode"]]
+
+export function hasProjectMarkers(dir, { homeDir } = {}) {
+  const abs = path.resolve(dir)
+  // 家目录一律走 resolveEnv 同款解析：库调用方传 homeDir、测试用 UNI_MEMORY_TEST_HOME 时都算得准
+  const home = resolveHomeDir(homeDir)
+  let isHome = false
+  try {
+    isHome = normalizeComparePath(abs) === normalizeComparePath(home)
+  } catch {
+    isHome = false
+  }
+  const markers = isHome ? STRICT_PROJECT_MARKERS : [...STRICT_PROJECT_MARKERS, ...TOOL_CONFIG_MARKERS]
+  return markers.some((segments) => fs.existsSync(path.join(abs, ...segments)))
+}
+
 export function findRoot(start = process.cwd(), env) {
   let current = path.resolve(start)
   const registeredPaths = getRegisteredPathsSet(env)
   while (true) {
-    const markers = [
-      path.join(current, ...MEMORY_DIR),
-      path.join(current, ".git"),
-      path.join(current, "opencode.json"),
-      path.join(current, "opencode.jsonc"),
-      path.join(current, ".opencode"),
-    ]
-    if (markers.some((item) => fs.existsSync(item))) return current
+    if (hasProjectMarkers(current, { homeDir: env?.homeDir })) return current
     if (registeredPaths.size > 0 && registeredPaths.has(normalizeComparePath(current))) {
       return current
     }
@@ -4098,27 +4113,58 @@ export function unbindGlobalProject(root, { env } = {}) {
   }
 }
 
+// 门控探针四态：退出码与输出 token 双重可判定，避免把“不在项目内/后端不可用”误当成“未初始化”
+const PROBE_EXIT = { ok: 0, uninitialized: 1, "no-project": 2, unavailable: 3 }
+
+function probeStatus(status, nodeVersion = String(process.versions.node || "unknown"), { homeDir } = {}) {
+  if (status.initialized) {
+    if (status.storage === "sqlite" && !supportsSqlite(nodeVersion)) {
+      return { reason: "unavailable", probe: `unavailable:sqlite:node-${nodeVersion}` }
+    }
+    const label =
+      status.scope === "global" ? `global:${status.storage}:${status.uuid}` : `project:${status.storage}`
+    return { reason: "ok", probe: label }
+  }
+  if (hasProjectMarkers(status.projectRoot, { homeDir })) return { reason: "uninitialized", probe: "uninitialized" }
+  return { reason: "no-project", probe: "no-project" }
+}
+
 function cmdStatus(root, args) {
   const status = getMemoryStatus(root, { checkShadowedGlobal: !args.check })
-  if (args.json) {
-    console.log(JSON.stringify(status, null, 2))
-    if (args.check && !status.initialized) process.exit(1)
-    return
-  }
+  const nodeVersion = String(process.versions.node || "unknown")
+  // home 用与 resolveEnv 同一套解析，保证“项目根判定”和“家目录判定”不会各算各的
+  const { reason, probe } = probeStatus(status, nodeVersion, { homeDir: resolveHomeDir() })
+  const usable = reason === "ok"
 
-  if (!status.initialized) {
-    if (args.check) {
-      console.log("uninitialized")
-      process.exit(1)
-    }
-    console.log("当前项目未初始化 uni-memory（scope: none）。")
-    console.log("运行 `uni-memory init`（项目级）或 `uni-memory init --scope global`（全局级）启用记忆。")
+  if (args.json) {
+    console.log(JSON.stringify({ ...status, probe, reason, usable, nodeVersion }, null, 2))
+    if (args.check && !usable) process.exit(PROBE_EXIT[reason] || 1)
     return
   }
 
   if (args.check) {
-    const label = status.scope === "global" ? `global:${status.storage}:${status.uuid}` : `project:${status.storage}`
-    console.log(label)
+    console.log(probe)
+    if (reason === "no-project") {
+      console.error(`ℹ 当前目录不在任何项目内（无 .git / docs/memory）：${status.projectRoot}`)
+      console.error("  项目在别的路径时请加 --root <项目根> 重跑，不要据此判定“未初始化”。")
+    } else if (reason === "unavailable") {
+      const where = status.uuid ? `${status.scope}:${status.uuid}` : status.scope
+      console.error(`⚠ 已初始化（${where}），但当前 Node v${nodeVersion} 无法读写 SQLite 记忆。`)
+      console.error("  已尝试自动切换到本机更高版本 Node 但没找到；请安装 Node >= 22.5，或设置 UNI_MEMORY_NODE 指向一个 22.5+ 的可执行文件。")
+      console.error("  本次检索失败不等于“无可复用记忆”。")
+    }
+    if (!usable) process.exit(PROBE_EXIT[reason] || 1)
+    return
+  }
+
+  if (!status.initialized) {
+    if (reason === "no-project") {
+      console.log("当前目录不在任何项目内（未找到 .git / docs/memory），未初始化 uni-memory。")
+      console.log("请在项目根目录执行，或加 --root <项目根>；不需要记忆的目录无需处理。")
+    } else {
+      console.log("当前项目未初始化 uni-memory（scope: none）。")
+      console.log("运行 `uni-memory init`（项目级）或 `uni-memory init --scope global`（全局级）启用记忆。")
+    }
     return
   }
 
@@ -4135,6 +4181,11 @@ function cmdStatus(root, args) {
   if (status.shadowedGlobal) {
     warn(
       `检测到项目级 docs/memory/ 与全局记忆并存：当前优先使用项目级 docs/memory/，全局项目 ${status.shadowedGlobal.uuid}（${status.shadowedGlobal.name}）处于被遮蔽状态。`,
+    )
+  }
+  if (reason === "unavailable") {
+    warn(
+      `当前 Node v${nodeVersion} 低于 SQLite 后端所需的 22.5，且未找到可自动切换的更高版本；检索与写入都会失败，请安装 Node >= 22.5 或设置 UNI_MEMORY_NODE。`,
     )
   }
 }

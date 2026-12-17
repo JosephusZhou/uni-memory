@@ -258,6 +258,7 @@ Notes:
   - On Windows the CLI is exposed through uni-memory.cmd (PowerShell / cmd.exe)
     and uni-memory (Git Bash) instead of a symlink.
   - After installing, run: uni-memory install -g
+  - After upgrading an existing install, run: uni-memory update -g
   - Repository: https://github.com/JosephusZhou/uni-memory
 '@
 
@@ -342,6 +343,19 @@ $nodeMajor = [int]$Matches[1]
 if ($nodeMajor -lt 18) {
   Die ('Node.js >= 18 is required. Current version: ' + $nodeVersion)
 }
+
+# Was there a working install before this run? Decides install -g vs update -g at the end.
+$previousVersion = ''
+$previousEntry = Join-Path $InstallHome 'bin\uni-memory.mjs'
+if (Test-Path -LiteralPath $previousEntry -PathType Leaf) {
+  try {
+    $previousVersion = ((& node $previousEntry --version 2>$null | ForEach-Object { "$_" }) -join '').Trim()
+  } catch {
+    $previousVersion = ''
+  }
+}
+# Already wired into agents (global skill source exists) -> refreshing is enough, no need to install -g again.
+$wasWired = Test-Path -LiteralPath (Join-Path $UserHome '.agents\skills\uni-memory') -PathType Container
 
 # ---------------------------------------------------------------------------
 # 2. Local source tree or remote clone
@@ -479,7 +493,13 @@ if ($versionExit -ne 0) {
 $version = (($versionOutput | ForEach-Object { "$_" }) -join "`n").Trim()
 if (-not $version) { $version = 'unknown' }
 
-Write-Host ('[OK] uni-memory v' + $version + ' installed: ' + $CmdShim + ' -> ' + $EntryFull)
+if ($previousVersion -and $previousVersion -ne $version) {
+  Write-Host ('[OK] uni-memory v' + $previousVersion + ' -> v' + $version + ' upgraded: ' + $CmdShim + ' -> ' + $EntryFull)
+} elseif ($previousVersion) {
+  Write-Host ('[OK] uni-memory v' + $version + ' reinstalled (same version): ' + $CmdShim + ' -> ' + $EntryFull)
+} else {
+  Write-Host ('[OK] uni-memory v' + $version + ' installed: ' + $CmdShim + ' -> ' + $EntryFull)
+}
 
 $sessionHasBin = Test-PathListContains $env:Path $BinDir
 $persistentHasBin = Test-PathListContains ([System.Environment]::GetEnvironmentVariable('Path', 'User')) $BinDir
@@ -523,5 +543,11 @@ if (-not $sessionHasBin -and ($persistentHasBin -or $addedToPath)) {
 } elseif (-not $sessionHasBin) {
   Write-Host '  0. Add the directory to PATH (see above), then open a new terminal.'
 }
-Write-Host '  1. Run `uni-memory install -g` to wire the global skill and prompts into detected agents.'
-Write-Host '  2. Run `uni-memory init` inside a project to create docs/memory/.'
+if ($previousVersion -and $wasWired) {
+  Write-Host ('  1. Run `uni-memory update -g` to refresh the global skill and prompt blocks to v' + $version + '.')
+  Write-Host '  2. Projects already initialized need no re-init; run `uni-memory init` only for new projects.'
+  Write-Host '  3. Optional: run `uni-memory doctor -g` to verify the global wiring.'
+} else {
+  Write-Host '  1. Run `uni-memory install -g` to wire the global skill and prompts into detected agents.'
+  Write-Host '  2. Run `uni-memory init` inside a project to create docs/memory/.'
+}

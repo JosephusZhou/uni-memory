@@ -1,6 +1,6 @@
 {
   "name": "uni-memory",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "Cross-session, cross-agent project memory CLI and global skill manager",
   "license": "MIT",
   "author": "JosephusZhou",

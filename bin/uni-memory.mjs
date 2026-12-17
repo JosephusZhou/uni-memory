@@ -1,12 +1,40 @@
 #!/usr/bin/env node
 
+import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { MEMORY_COMMANDS, runMemoryCommand } from "../src/memory.mjs"
+import { findUsableNode, listNodeCandidates, meetsNodeMin } from "../src/node-shim.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PKG_PATH = path.resolve(__dirname, "..", "package.json")
+
+/**
+ * Agent 进程常常不是交互式 shell（nvm 只写在 ~/.zshrc，GUI 启动的客户端拿到系统 node 18/20），
+ * 于是 SQLite 记忆整块读不出来。版本不够时切到本机已装的新版 Node 重跑自己，退出码原样透传。
+ * 关掉：UNI_MEMORY_NO_REEXEC=1；指定：UNI_MEMORY_NODE=/path/to/node。
+ */
+function reexecWithCompatibleNode() {
+  if (process.env.UNI_MEMORY_REEXEC || process.env.UNI_MEMORY_NO_REEXEC) return
+  if (meetsNodeMin(process.versions.node)) return
+
+  const found = findUsableNode(listNodeCandidates())
+  if (!found) return
+
+  const result = spawnSync(found.path, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
+    stdio: "inherit",
+    env: {
+      ...process.env,
+      UNI_MEMORY_REEXEC: "1",
+      UNI_MEMORY_NODE: found.path,
+      // 记住“用户当初是怎么调起我的”（可能是 npm link 的软链），否则子进程只剩真实路径，会误判安装方式
+      UNI_MEMORY_ENTRY: process.argv[1],
+    },
+  })
+  process.exit(result.status ?? 1)
+}
+
 
 export function readVersion() {
   try {
@@ -115,6 +143,13 @@ function isMain() {
 }
 
 if (isMain()) {
+  reexecWithCompatibleNode()
+  // re-exec 后 argv[1] 已被换成真实路径；还原成用户原始入口，upgrade/doctor 才能认出 npm link。
+  // isMain() 上面已用真实路径比对过，这里改不会影响主入口判定。
+  if (process.env.UNI_MEMORY_ENTRY) {
+    process.argv[1] = process.env.UNI_MEMORY_ENTRY
+    delete process.env.UNI_MEMORY_ENTRY
+  }
   dispatch(process.argv.slice(2)).catch((err) => {
     console.error(`✖ ${err?.message || err}`)
     process.exit(1)

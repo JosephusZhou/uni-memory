@@ -62,7 +62,7 @@ describe("SQLite 存储层基础能力与 Node 版本门控", () => {
     assert.ok(tokens.includes("manager"))
   })
 
-  it("单文件落盘无 wal/shm 残留，支持完整事务 CRUD 与归档", () => {
+  it("单文件落盘无 wal/shm 残留，支持完整事务 CRUD 与归档", { skip: !supportsSqlite() }, () => {
     const root = makeProject()
     const dbFile = initSqliteDb(root)
     assert.equal(dbFile, sqliteDbPath(root))
@@ -123,7 +123,7 @@ describe("SQLite 存储层基础能力与 Node 版本门控", () => {
     assert.deepEqual(memFiles, ["memory.db"])
   })
 
-  it("独立子进程懒加载 node:sqlite 时不向 stderr 泄漏 ExperimentalWarning", () => {
+  it("独立子进程懒加载 node:sqlite 时不向 stderr 泄漏 ExperimentalWarning", { skip: !supportsSqlite() }, () => {
     const root = makeProject()
     const script = `
       import { initSqliteDb, sqliteUpsertEntry, sqliteListEntries } from ${JSON.stringify(MODULE_URL)};
@@ -170,7 +170,7 @@ describe("SQLite 存储层基础能力与 Node 版本门控", () => {
     assert.equal(stderr.includes("ExperimentalWarning"), false, `Unexpected stderr: ${stderr}`)
   })
 
-  it("project 作用域保持 DELETE 日志模式，global 作用域启用 WAL 与 busy_timeout=5000 并支持多进程并发读写", async () => {
+  it("project 作用域保持 DELETE 日志模式，global 作用域启用 WAL 与 busy_timeout=5000 并支持多进程并发读写", { skip: !supportsSqlite() }, async () => {
     const projectRoot = makeProject()
     const globalStoreDir = path.join(makeProject(), "projects", "test-uuid")
 

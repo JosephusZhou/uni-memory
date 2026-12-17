@@ -31,7 +31,7 @@ import {
   updateProjectConfig,
 } from "../src/memory.mjs"
 import { initProject, runInitCommand } from "../src/init.mjs"
-import { initSqliteDb } from "../src/storage-sqlite.mjs"
+import { initSqliteDb, supportsSqlite } from "../src/storage-sqlite.mjs"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const CLI_BIN = path.resolve(__dirname, "..", "bin", "uni-memory.mjs")
@@ -298,7 +298,10 @@ test("2.2 scope===none 时 context/search 优雅提示未初始化且不创建�
 })
 
 for (const backend of ["markdown", "sqlite"]) {
-  test(`2.2 全局 ${backend} 后端全命令等价性、零仓库污染与跨分支 worktree check 提示`, () => {
+  test(
+    `2.2 全局 ${backend} 后端全命令等价性、零仓库污染与跨分支 worktree check 提示`,
+    { skip: backend === "sqlite" && !supportsSqlite() },
+    () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `um-g-${backend}-`))
     try {
       const fakeHome = path.join(tmp, "home")
@@ -398,7 +401,7 @@ for (const backend of ["markdown", "sqlite"]) {
   })
 }
 
-test("4.1 init 两步交互、完整参数、多 worktree 重复 init 与双存储并存提醒", async () => {
+test("4.1 init 两步交互、完整参数、多 worktree 重复 init 与双存储并存提醒", { skip: !supportsSqlite() }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "um-init-global-"))
   try {
     const fakeHome = path.join(tmp, "home")
@@ -516,7 +519,7 @@ test("4.1 init 两步交互、完整参数、多 worktree 重复 init 与双存�
   }
 })
 
-test("4.2 跨作用域与跨格式组合迁移（backup/keep-source/clean/冲突拦截/校验失败回滚/剥离本机路径）", () => {
+test("4.2 跨作用域与跨格式组合迁移（backup/keep-source/clean/冲突拦截/校验失败回滚/剥离本机路径）", { skip: !supportsSqlite() }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "um-mig-scope-"))
   try {
     const fakeHome = path.join(tmp, "home")

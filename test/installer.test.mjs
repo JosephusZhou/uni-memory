@@ -160,21 +160,21 @@ describe("Group 3: agents 注册表与 prompt-block 标记块", () => {
     ])
   })
 
-  it("upsertManagedBlock / removeManagedBlock 幂等、兼容 v1/v2 升级到 v3、保留块外用户内容", () => {
-    const bodyV3 = "## Uni Memory\n\n支持 docs/memory/ 与 uni-memory status --check。"
+  it("upsertManagedBlock / removeManagedBlock 幂等、兼容 v1/v2 升级到 v4、保留块外用户内容", () => {
+    const bodyV4 = "## Uni Memory\n\n支持 docs/memory/ 与 uni-memory status --check。"
 
     // 1. 首次写入空文件
-    const first = upsertManagedBlock("", bodyV3)
+    const first = upsertManagedBlock("", bodyV4)
     assert.equal(first.changed, true)
     assert.equal(hasManagedBlock(first.content), true)
-    assert.equal(getManagedBlockVersion(first.content), 3)
+    assert.equal(getManagedBlockVersion(first.content), 4)
 
     // 2. 二次幂等
-    const second = upsertManagedBlock(first.content, bodyV3)
+    const second = upsertManagedBlock(first.content, bodyV4)
     assert.equal(second.changed, false)
     assert.equal(second.content, first.content)
 
-    // 3. 保留块前后用户内容并把 v1 与 v2 原地升级为 v3
+    // 3. 保留块前后用户内容并把 v1 与 v2 原地升级为 v4
     for (const oldVer of [1, 2]) {
       const legacy = [
         "# My Rules",
@@ -188,14 +188,14 @@ describe("Group 3: agents 注册表与 prompt-block 标记块", () => {
         "",
       ].join("\n")
       assert.equal(getManagedBlockVersion(legacy), oldVer)
-      const upgraded = upsertManagedBlock(legacy, bodyV3)
+      const upgraded = upsertManagedBlock(legacy, bodyV4)
       assert.equal(upgraded.changed, true)
-      assert.equal(getManagedBlockVersion(upgraded.content), 3)
-      assert.match(upgraded.content, /^# My Rules\n\n<!-- uni-memory:begin v3 -->/)
+      assert.equal(getManagedBlockVersion(upgraded.content), 4)
+      assert.match(upgraded.content, /^# My Rules\n\n<!-- uni-memory:begin v4 -->/)
       assert.match(upgraded.content, /## Other Notes\nkeep me intact\n$/)
 
       // 升级后再次 upsert 完全幂等
-      const idempotent = upsertManagedBlock(upgraded.content, bodyV3)
+      const idempotent = upsertManagedBlock(upgraded.content, bodyV4)
       assert.equal(idempotent.changed, false)
       assert.equal(idempotent.content, upgraded.content)
     }
@@ -203,7 +203,7 @@ describe("Group 3: agents 注册表与 prompt-block 标记块", () => {
     // 4. 卸载仅删除标记块，外围内容完好无损
     const upgradedForRemove = upsertManagedBlock(
       "# My Rules\n\n<!-- uni-memory:begin v2 -->\nold\n<!-- uni-memory:end -->\n\n## Other Notes\nkeep me intact\n",
-      bodyV3,
+      bodyV4,
     )
     const removed = removeManagedBlock(upgradedForRemove.content)
     assert.equal(removed.changed, true)
@@ -218,8 +218,8 @@ describe("Group 3: agents 注册表与 prompt-block 标记块", () => {
     assert.equal(removedOnly.content, "")
 
     // 6. 损坏的不完整标记拒绝修改
-    assert.throws(() => upsertManagedBlock("<!-- uni-memory:begin v3 -->\nbroken", bodyV3), /不完整/)
-    assert.throws(() => removeManagedBlock("<!-- uni-memory:begin v3 -->\nbroken"), /不完整/)
+    assert.throws(() => upsertManagedBlock("<!-- uni-memory:begin v4 -->\nbroken", bodyV4), /不完整/)
+    assert.throws(() => removeManagedBlock("<!-- uni-memory:begin v4 -->\nbroken"), /不完整/)
 
     // 7. 替换正文包含 $$ / $& / $1 时按字面写入，不被正则替换语法破坏
     const dollarBody = "示例：PID=$$ 引用=$& 参数=$1"
@@ -300,7 +300,7 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     // 全局提示词包含门控且保留用户原有正文
     const claudeMd = fs.readFileSync(path.join(home, ".claude", "CLAUDE.md"), "utf8")
     assert.match(claudeMd, /^# User Global Rules/)
-    assert.match(claudeMd, /<!-- uni-memory:begin v3 -->/)
+    assert.match(claudeMd, /<!-- uni-memory:begin v4 -->/)
     assert.match(claudeMd, /uni-memory status --check/)
     assert.match(claudeMd, /docs\/memory\//)
 
@@ -633,7 +633,7 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     const claudeMd = path.join(home, ".claude", "CLAUDE.md")
     fs.writeFileSync(
       claudeMd,
-      fs.readFileSync(claudeMd, "utf8").replace("uni-memory:begin v3", "uni-memory:begin v2"),
+      fs.readFileSync(claudeMd, "utf8").replace("uni-memory:begin v4", "uni-memory:begin v2"),
       "utf8",
     )
 
@@ -658,7 +658,7 @@ describe("Group 4: 全局安装、刷新、体检与安全卸载（install -g / 
     assert.ok(res.changedCount > 0)
     const after = fs.readFileSync(claudeMd, "utf8")
     assert.equal(after.includes("uni-memory:begin v2"), false)
-    assert.equal(after.includes("uni-memory:begin v3"), true)
+    assert.equal(after.includes("uni-memory:begin v4"), true)
 
     // 只保留安装痕迹、没有块过旧时，doctor 仍只报警不动盘
     const docClean = doctorGlobal(makeHostEnv(home, { clis: ["claude"] }))
@@ -1177,12 +1177,12 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     assert.ok(dryUninst.notes.some((n) => n.includes("将清理受管 CLI 入口")))
   })
 
-  it("doctorGlobal 与 doctorProject 能检测同版本（v3）提示词块和旁挂规则的内容漂移，以及 v2 -> v3 原地升级", () => {
+  it("doctorGlobal 与 doctorProject 能检测同版本（v4）提示词块和旁挂规则的内容漂移，以及 v2 -> v4 原地升级", () => {
     const home = makeTempDir("um-drift-home-")
     const proj = makeTempDir("um-drift-proj-")
     const env = makeHostEnv(home, { clis: ["claude"] })
 
-    // 0. 旧版 v2 提示词块被 doctorGlobal 检出，并被 installGlobal 原地升级为 v3 且保留用户内容
+    // 0. 旧版 v2 提示词块被 doctorGlobal 检出，并被 installGlobal 原地升级为 v4 且保留用户内容
     installGlobal({ env, agentIds: ["claude-code"] })
     const claudeGlobalPrompt = path.join(home, ".claude", "CLAUDE.md")
     fs.writeFileSync(
@@ -1195,14 +1195,14 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     assert.ok(docV2.problems.some((p) => p.includes("v2")))
     installGlobal({ env, agentIds: ["claude-code"] })
     const upgradedClaude = fs.readFileSync(claudeGlobalPrompt, "utf8")
-    assert.match(upgradedClaude, /^# Keep\n\n<!-- uni-memory:begin v3 -->/)
+    assert.match(upgradedClaude, /^# Keep\n\n<!-- uni-memory:begin v4 -->/)
     assert.match(upgradedClaude, /uni-memory status --check/)
     assert.equal(doctorGlobal(env).ok, true)
 
-    // 1. 全局提示词改为同版本 v3 但内容过旧
+    // 1. 全局提示词改为同版本 v4 但内容过旧
     fs.writeFileSync(
       claudeGlobalPrompt,
-      "# Keep\n\n<!-- uni-memory:begin v3 -->\n旧版 v3 提示词内容\n<!-- uni-memory:end -->\n",
+      "# Keep\n\n<!-- uni-memory:begin v4 -->\n旧版 v4 提示词内容\n<!-- uni-memory:end -->\n",
       "utf8",
     )
     const docGlobalStale = doctorGlobal(env)
@@ -1212,17 +1212,17 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     installGlobal({ env, agentIds: ["claude-code"] })
     assert.equal(doctorGlobal(env).ok, true)
 
-    // 2. 项目级 AGENTS.md 与 TRAE 旁挂规则均为同版本 v3 但内容过旧
+    // 2. 项目级 AGENTS.md 与 TRAE 旁挂规则均为同版本 v4 但内容过旧
     initProject({ projectRoot: proj, env })
     installProject({ projectRoot: proj, env, agentIds: ["trae-cn", "codex"] })
     fs.writeFileSync(
       path.join(proj, "AGENTS.md"),
-      "<!-- uni-memory:begin v3 -->\n旧版项目规则\n<!-- uni-memory:end -->\n",
+      "<!-- uni-memory:begin v4 -->\n旧版项目规则\n<!-- uni-memory:end -->\n",
       "utf8",
     )
     fs.writeFileSync(
       path.join(proj, ".trae", "rules", "uni-memory.md"),
-      "---\nalwaysApply: true\ndescription: test\n---\n\n<!-- uni-memory:file v3 -->\n\n旧版旁挂规则\n",
+      "---\nalwaysApply: true\ndescription: test\n---\n\n<!-- uni-memory:file v4 -->\n\n旧版旁挂规则\n",
       "utf8",
     )
     const docProjStale = doctorProject(proj, env)
@@ -1462,7 +1462,7 @@ describe("Group 5: 项目级 init、install 去重、旧版 v1 遗留清理与 d
     )
     const updRes = updateProject({ projectRoot: proj, env })
     assert.equal(fs.existsSync(path.join(proj, "docs", "memory")), false)
-    assert.match(fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8"), /<!-- uni-memory:begin v3 -->/)
+    assert.match(fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8"), /<!-- uni-memory:begin v4 -->/)
     assert.ok(updRes.notes.some((n) => n.includes("uni-memory update -g")))
 
     // 3. doctorProject 报告 global 作用域、UUID 与后端

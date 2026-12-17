@@ -23,7 +23,7 @@
    - **`uni-memory install -g`（推荐）**：把 Skill 真源写入 `~/.agents/skills/uni-memory/`，仅为需要独立目录的 Agent 建立**单技能软链**（原生扫描 `~/.agents/skills` 的工具不重复建链，并自动清理它们旧私有目录里遗留的软链与副本），绝不覆盖你原有的其他技能；同时向支持的 Agent 全局提示词文件幂等注入带 `docs/memory/` 门控的标记块。
    - **`uni-memory install`（项目级，可选）**：面向团队协作（共享 `AGENTS.md` / `CLAUDE.md`）或 TRAE 等没有纯文本全局规则文件的 IDE；检测到全局已有 Skill 时自动跳过项目级技能复制。
 3. **项目记忆开关与读写层（`init` + 记忆命令）**
-   - 进入想开启记忆的仓库运行一次 `uni-memory init`，生成 `docs/memory/` 即可自动激活全局门控；**未初始化 `docs/memory/` 的普通仓库完全静默跳过**，不会多出任何目录或冗余回复。
+   - 进入想开启记忆的仓库运行一次 `uni-memory init`（项目级，生成 `docs/memory/`）或 `uni-memory init --scope global`（全局级，仓库零文件），即可自动激活全局门控；**既未初始化 `docs/memory/` 又未绑定全局记忆的普通仓库完全静默跳过**，不会多出任何目录或冗余回复。
    - 统一通过 `uni-memory context` / `search` / `get` / `new --body` / `edit` / `check` 读写记忆，同时支持 **Markdown**（默认，纯文本进 Git）和 **SQLite**（FTS5 中英文检索 + 单文件实时索引）两种存储后端，并可随时无损互转。
 
 ---
@@ -36,6 +36,10 @@
 | **Node.js（Markdown 模式）** | **Node.js ≥ 18**（仅使用标准库，零外部依赖） |
 | **Node.js（SQLite 模式）** | **Node.js ≥ 22.5**（使用原生 `node:sqlite`，同样零外部依赖；低于 22.5 时 `init` 自动隐藏 SQLite 选项） |
 | **Git** | 远程一键安装、`uni-memory upgrade`、源码漂移检测与 `pre-commit` hook 需要 `git` |
+
+> **nvm / fnm 用户注意**：版本管理器一般只写在交互式 shell 配置里（如 `~/.zshrc`），而 Agent 客户端往往是 GUI 启动或非交互 shell，PATH 里只有系统 node（常见 18/20），于是 SQLite 记忆会“明明有却读不出来”。
+> CLI 启动时若发现当前 Node < 22.5，会自动在本机已装的 Node（nvm / volta / fnm / Homebrew）里挑一个达标的**重新执行自己**，退出码原样透传；可用 `UNI_MEMORY_NODE=/path/to/node` 指定，`UNI_MEMORY_NO_REEXEC=1` 关闭。
+
 
 ---
 
@@ -89,6 +93,8 @@ uni-memory install -g --yes
 uni-memory install -g --refresh
 ```
 
+> 已经接入过就不用重跑 `install -g`：升级 CLI 后脚本会提示「下一步（升级）」，直接 `uni-memory update -g` 把已接入的 Agent 技能与提示词原地刷新到新版本即可；只有新项目才需要 `uni-memory init`。
+
 ### 第 3 步：在目标项目启用记忆系统
 
 ```bash
@@ -112,7 +118,7 @@ uni-memory install
 
 ```bash
 uni-memory status      # 查看当前项目生效的作用域、后端、UUID 与路径
-uni-memory doctor -g   # 检查全局 Skill 软链、v3 提示词与 ~/.uni-memory/ 注册表健康度
+uni-memory doctor -g   # 检查全局 Skill 软链、v4 提示词与 ~/.uni-memory/ 注册表健康度
 uni-memory doctor      # 检查当前项目记忆、双存储冲突与健康度
 ```
 
@@ -124,7 +130,7 @@ uni-memory doctor      # 检查当前项目记忆、双存储冲突与健康度
 
 ```text
 [任务开始]
-   ├─ 检查 docs/memory/ 或静默运行 uni-memory status --check（未初始化则完全跳过）
+   ├─ 在项目根跑探针 uni-memory status --check（只看 token 与退出码，四态见下表）
    ├─ uni-memory context <待改文件...> --git-diff   # 按文件与 git 变更预取（自动附带置顶铁律）
    ├─ uni-memory search "<关键词>" --brief         # 补充关键词检索（支持中英文混合分词）
    └─ uni-memory get <id>                          # 按需打开最多 3 条完整记忆
@@ -136,8 +142,22 @@ uni-memory doctor      # 检查当前项目记忆、双存储冲突与健康度
 [任务结束：过“记忆闸门”]
    ├─ 5 个问题全答“是”才写：未来会再踩坑？项目相关且非显而易见？能改变下次做法？有证据？无秘密？
    ├─ 先搜后写：同主题用 uni-memory edit <id> 更新；新主题用 uni-memory new --body "..." 一步落盘
-   └─ 收尾校验：uni-memory check（提交前由 Git pre-commit 自动执行 check --staged）
+   ├─ 收尾校验：uni-memory check（提交前由 Git pre-commit 自动执行 check --staged）
+   └─ 末尾回报：写入 ≤3 行；确实无可复用结论时写「记忆：本次无可复用记忆（探针原样输出）」
 ```
+
+### 门控探针的四种结果（不要混为一谈）
+
+`uni-memory status --check` 只输出一个 token，并靠退出码区分，避免 AI 把“不在项目里 / Node 版本不够”误报成“项目没启用记忆”：
+
+| token | 退出码 | 含义 | AI 该做什么 |
+| --- | --- | --- | --- |
+| `global:sqlite:<uuid>`、`project:markdown` 等 | 0 | 已启用（全局或项目级） | 正常检索与落盘 |
+| `no-project` | 2 | 当前目录不在任何项目内（cwd 不是仓库） | 加 `--root <项目根>` 或 `cd` 到项目根重跑，**不得**据此判定“未初始化”；确实找不到项目根就静默跳过，回复里不提任何记忆字样 |
+| `uninitialized` | 1 | 在项目内但未启用记忆 | 完全静默跳过，回复中不提任何记忆字样 |
+| `unavailable:sqlite:node-<版本>` | 3 | 已启用，但当前 Node 读不了 SQLite（CLI 已自动找过本机更高版本） | 如实报「记忆：未检索（SQLite 需 Node >= 22.5）」，**不得**说成“无可复用记忆” |
+
+`--json` 会额外给出 `probe`、`reason`、`usable`、`nodeVersion`，方便脚本判定。
 
 ### 6 种记忆类型
 
@@ -340,7 +360,7 @@ uni-memory clean
 
 - **防密钥泄漏拦截**：`new`、`edit`、`check` 与 `pre-commit` 会扫描常见 API Key、Token、私钥、带密码的连接串等敏感模式；命中时直接阻断写入或提交，也可加 `--redact` 自动脱敏为 `{env:REDACTED}`。
 - **不破坏既有 Agent 环境**：
-  - 写入全局提示词时只维护 `<!-- uni-memory:begin v3 --> ... <!-- uni-memory:end -->` 标记块，原有用户指令原样保留（老用户运行 `uni-memory upgrade` 或 `uni-memory update -g` 即可自动从 `v1`/`v2` 原地升级到 `v3`）。
+  - 写入全局提示词时只维护 `<!-- uni-memory:begin v4 --> ... <!-- uni-memory:end -->` 标记块，原有用户指令原样保留（老用户运行 `uni-memory upgrade` 或 `uni-memory update -g` 即可自动从 `v1`/`v2`/`v3` 原地升级到 `v4`）。
   - 若目标技能目录里已存在非托管的同名文件夹，默认报错跳过，绝不擅自覆盖（需明确加 `--force`）。
 - **不污染未启用仓库**：全局提示词自带门控条件，普通仓库既无 `docs/memory/` 且未初始化全局记忆时 AI 完全跳过，不建目录、不在回复末尾强行输出多余内容。
 - **卸载不删全局记忆数据**：`uni-memory uninstall -g` 即使附带 `--purge-cli` 也绝不会删除 `~/.uni-memory/` 中的用户项目记忆数据。
